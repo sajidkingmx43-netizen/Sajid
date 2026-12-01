@@ -12,8 +12,8 @@ import {
 import { markAllNotificationsRead, markNotificationRead } from '../services/brothersApi';
 import {
   getBrowserPermissionState,
+  getPushEnvironmentInfo,
   getPushNotificationPreference,
-  isFcmEnvironmentSupported,
   registerDeviceForPush,
   unregisterDevicePush,
 } from '../services/fcm';
@@ -49,11 +49,11 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   useEffect(() => {
     let active = true;
     const loadStatus = async () => {
-      const supported = await isFcmEnvironmentSupported();
+      const env = await getPushEnvironmentInfo();
       if (!active) return;
-      setPushSupported(supported);
-      if (!supported) {
-        setPushNote('এই ব্রাউজার বা পরিবেশে পুশ নোটিফিকেশন সমর্থিত নয়।');
+      setPushSupported(env.supported);
+      if (!env.supported) {
+        setPushNote(env.detailMessage);
         return;
       }
 
@@ -61,9 +61,13 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         const pref = await getPushNotificationPreference(currentUserId);
         if (!active) return;
         const perm = getBrowserPermissionState();
-        setPushEnabled(pref && perm === 'granted');
+        const isNativeOrOneSignal =
+          env.mode === 'android-bridge' || env.mode === 'onesignal-sdk';
+        setPushEnabled(pref && (perm === 'granted' || (isNativeOrOneSignal && perm !== 'denied')));
         if (perm === 'denied') {
-          setPushNote('ব্রাউজারে নোটিফিকেশন ব্লক করা আছে। সাইট সেটিংস থেকে Allow করুন।');
+          setPushNote('ডিভাইসে নোটিফিকেশন ব্লক করা আছে। অ্যাপ/ব্রাউজার সেটিংস থেকে Allow করুন।');
+        } else if (env.detailMessage) {
+          setPushNote(env.detailMessage);
         }
       }
     };
@@ -89,11 +93,16 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
           setPushNote('এই ডিভাইসে নতুন মেসেজের পুশ নোটিফিকেশন চালু হয়েছে।');
         } else if (res.reason === 'permission-denied') {
           setPushEnabled(false);
-          setPushNote('নোটিফিকেশন অনুমতি ব্লক করা আছে। ব্রাউজার সেটিংস থেকে Allow করুন।');
+          setPushNote('নোটিফিকেশন অনুমতি ব্লক করা আছে। অ্যাপ/ব্রাউজার সেটিংস থেকে Allow করুন।');
         } else if (res.reason === 'missing-vapid-key') {
           setPushEnabled(false);
           setPushNote(
             'ওয়েব পুশ চালু করতে Firebase Console থেকে Web Push VAPID Key (VITE_FIREBASE_VAPID_KEY) যুক্ত করুন।'
+          );
+        } else if (res.reason === 'webview-no-bridge') {
+          setPushEnabled(false);
+          setPushNote(
+            'এই Android APK WebView-তে নেটিভ পুশ ব্রিজ যুক্ত নেই। বন্ধ থাকা অবস্থায় নোটিফিকেশন পেতে APK বিল্ডে নেটিভ Android FCM বা OneSignal SDK যুক্ত করুন।'
           );
         } else if (res.reason === 'unsupported') {
           setPushEnabled(false);

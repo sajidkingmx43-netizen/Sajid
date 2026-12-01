@@ -18,6 +18,7 @@ import {
 } from 'firebase/firestore';
 import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
 import { db, handleFirestoreError, OperationType, storage } from '../firebase';
+import { notifyNewChatMessage } from './fcm';
 import type {
   ChatMessage,
   Conversation,
@@ -696,11 +697,14 @@ export async function openOrCreateConversation(
 export async function sendChatMessage(params: {
   currentUserId: string;
   friendId: string;
+  senderName?: string;
+  senderPhoto?: string;
   existingConversation?: Conversation;
   text: string;
   imageFile?: File | null;
 }): Promise<void> {
-  const { currentUserId, friendId, existingConversation, text, imageFile } = params;
+  const { currentUserId, friendId, senderName, senderPhoto, existingConversation, text, imageFile } =
+    params;
   const { pairId, users } = getPairId(currentUserId, friendId);
   const path = `messages`;
 
@@ -756,6 +760,16 @@ export async function sendChatMessage(params: {
     });
 
     await batch.commit();
+
+    void notifyNewChatMessage({
+      messageId: msgRef.id,
+      conversationId: pairId,
+      senderId: currentUserId,
+      receiverId: friendId,
+      senderName,
+      senderPhoto,
+      preview,
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }

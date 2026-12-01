@@ -14,12 +14,29 @@ import {
   onMessage,
   type MessagePayload,
 } from 'firebase/messaging';
-import { db } from '../firebase';
+import { auth, db } from '../firebase';
+
+export type PushChannelMode =
+  | 'android-bridge'
+  | 'onesignal-sdk'
+  | 'web-fcm'
+  | 'webview-no-bridge'
+  | 'unsupported';
+
+export interface PushEnvironmentInfo {
+  mode: PushChannelMode;
+  supported: boolean;
+  isAndroidWebView: boolean;
+  providerLabel: string;
+  detailMessage: string;
+}
 
 export interface FcmRegistrationResult {
   ok: boolean;
+  mode?: PushChannelMode;
   reason?:
     | 'unsupported'
+    | 'webview-no-bridge'
     | 'permission-denied'
     | 'permission-default'
     | 'missing-vapid-key'
@@ -33,6 +50,57 @@ export interface ForegroundChatPushPayload {
   senderPhoto: string;
   preview: string;
   conversationId: string;
+}
+
+interface NativeAndroidPushBridge {
+  isSupported?: () => boolean;
+  getPlatform?: () => string;
+  getPermissionStatus?: () => string;
+  requestPermission?: () => unknown;
+  getFcmToken?: () => string | null | Promise<string | null>;
+  setExternalUserId?: (uid: string) => void;
+  clearExternalUserId?: () => void;
+  removeExternalUserId?: () => void;
+  setOneSignalUser?: (uid: string) => void;
+  logoutOneSignalUser?: () => void;
+  getOneSignalId?: () => string | null;
+}
+
+interface OneSignalLike {
+  init?: (config: Record<string, unknown>) => Promise<void> | void;
+  login?: (externalId: string) => Promise<void> | void;
+  logout?: () => Promise<void> | void;
+  setExternalUserId?: (externalId: string) => void;
+  removeExternalUserId?: () => void;
+  Notifications?: {
+    permission?: boolean;
+    requestPermission?: () => Promise<boolean> | void;
+    addEventListener?: (event: string, cb: (ev: Record<string, unknown>) => void) => void;
+  };
+  User?: {
+    PushSubscription?: {
+      id?: string | null;
+      optedIn?: boolean;
+      optIn?: () => Promise<void> | void;
+      optOut?: () => Promise<void> | void;
+    };
+  };
+  push?: (fn: (os: OneSignalLike) => void) => void;
+}
+
+declare global {
+  interface Window {
+    BrothersAndroidPush?: NativeAndroidPushBridge;
+    AndroidPush?: NativeAndroidPushBridge;
+    Android?: NativeAndroidPushBridge;
+    AndroidInterface?: NativeAndroidPushBridge;
+    JSInterface?: NativeAndroidPushBridge;
+    NativeAndroid?: NativeAndroidPushBridge;
+    OneSignal?: OneSignalLike;
+    OneSignalDeferred?: Array<(os: OneSignalLike) => void | Promise<void>>;
+    __brothersOnNativeFcmToken?: (token: string) => void;
+    __brothersOnNotificationTap?: (senderId: string) => void;
+  }
 }
 
 const TOKEN_STORAGE_PREFIX = 'brothers_fcm_token_id_';
@@ -88,14 +156,192 @@ export function getVapidKey(): string {
   return (import.meta.env.VITE_FIREBASE_VAPID_KEY || '').trim();
 }
 
+export function getPushApiBaseUrl(): string {
+  const configured = (import.meta.env.VITE_PUSH_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (configured) return configured;
+  if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
+    return '';
+  }
+  return '';
+}
+
+function hasPushBridgeMethods(candidate: unknown): candidate is NativeAndroidPushBridge {
+  if (!candidate || typeof candidate !== 'object') return false;
+  const b = candidate as NativeAndroidPushBridge;
+  return Boolean(
+    typeof b.setExternalUserId === 'function' ||
+      typeof b.setOneSignalUser === 'function' ||
+      typeof b.getFcmToken === 'function' ||
+      typeof b.requestPermission === 'function'
+  );
+}
+
+function getNativeBridge(): NativeAndroidPushBridge | null {
+  if (typeof window === 'undefined') return null;
+  if (window.BrothersAndroidPush) return window.BrothersAndroidPush;
+  if (window.AndroidPush) return window.AndroidPush;
+  const candidates = [
+    window.Android,
+    window.AndroidInterface,
+    window.JSInterface,
+    window.NativeAndroid,
+  ];
+  for (const item of candidates) {
+    if (hasPushBridgeMethods(item)) {
+      return item;
+    }
+  }
+  return null;
+}
+
+export function isAndroidWebViewEnvironment(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const hasWvUa = /Android/i.test(ua) && (/; wv\)/i.test(ua) || /Version\/\d+\.\d+/i.test(ua));
+  const isAndroidFileOrAsset =
+    /Android/i.test(ua) &&
+    (window.location?.protocol === 'file:' || window.location?.protocol === 'content:');
+  return Boolean(getNativeBridge() || hasWvUa || isAndroidFileOrAsset);
+}
+
+function getInjectedOneSignal(): OneSignalLike | null {
+  if (typeof window === 'undefined') return null;
+  if (window.OneSignal && (window.OneSignal.login || window.OneSignal.User || window.OneSignal.setExternalUserId)) {
+    return window.OneSignal;
+  }
+  return null;
+}
+
+let cachedPublicOneSignalAppId: string | null = null;
+let oneSignalWebInitPromise: Promise<OneSignalLike | null> | null = null;
+
+async function resolvePublicOneSignalAppId(): Promise<string> {
+  if (cachedPublicOneSignalAppId !== null) return cachedPublicOneSignalAppId;
+  const fromEnv = (import.meta.env.VITE_ONESIGNAL_APP_ID || '').trim();
+  if (fromEnv) {
+    cachedPublicOneSignalAppId = fromEnv;
+    return fromEnv;
+  }
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') {
+    return '';
+  }
+  const baseUrl = getPushApiBaseUrl();
+  if (!baseUrl && !window.location?.protocol?.startsWith('http')) {
+    return '';
+  }
+  try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? window.setTimeout(() => controller.abort(), 3000) : 0;
+    const res = await fetch(`${baseUrl}/api/push/config`, {
+      signal: controller?.signal,
+    });
+    if (timer) window.clearTimeout(timer);
+    if (!res.ok) return '';
+    const json = (await res.json().catch(() => null)) as { oneSignalAppId?: string } | null;
+    const fetched = typeof json?.oneSignalAppId === 'string' ? json.oneSignalAppId.trim() : '';
+    cachedPublicOneSignalAppId = fetched;
+    return fetched;
+  } catch {
+    return '';
+  }
+}
+
+async function ensureOneSignalWebSdk(): Promise<OneSignalLike | null> {
+  const existing = getInjectedOneSignal();
+  if (existing) return existing;
+
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return null;
+  if (getNativeBridge()) return null;
+  if (window.location?.protocol !== 'https:' && window.location?.hostname !== 'localhost') {
+    return null;
+  }
+  if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+    return null;
+  }
+
+  if (oneSignalWebInitPromise) return oneSignalWebInitPromise;
+
+  oneSignalWebInitPromise = (async () => {
+    const appId = await resolvePublicOneSignalAppId();
+    if (!appId) return null;
+
+    return await new Promise<OneSignalLike | null>((resolve) => {
+      let settled = false;
+      const done = (val: OneSignalLike | null) => {
+        if (!settled) {
+          settled = true;
+          resolve(val);
+        }
+      };
+
+      const timeout = window.setTimeout(() => done(getInjectedOneSignal()), 3500);
+      window.OneSignalDeferred = window.OneSignalDeferred || [];
+      window.OneSignalDeferred.push(async (OneSignal) => {
+        try {
+          if (typeof OneSignal.init === 'function') {
+            await OneSignal.init({
+              appId,
+              allowLocalhostAsSecureOrigin: true,
+              serviceWorkerPath: 'OneSignalSDKWorker.js',
+              serviceWorkerParam: { scope: '/' },
+            });
+          }
+          OneSignal.Notifications?.addEventListener?.('click', (event) => {
+            const notif = (event as { notification?: { additionalData?: { senderId?: string }; data?: { senderId?: string } } })?.notification;
+            const senderId = notif?.additionalData?.senderId || notif?.data?.senderId || '';
+            if (typeof senderId === 'string' && senderId.trim() && window.__brothersOnNotificationTap) {
+              window.__brothersOnNotificationTap(senderId.trim());
+            }
+          });
+          window.clearTimeout(timeout);
+          done(OneSignal);
+        } catch {
+          window.clearTimeout(timeout);
+          done(null);
+        }
+      });
+
+      if (!document.querySelector('script[data-brothers-onesignal="1"]')) {
+        const script = document.createElement('script');
+        script.src = 'https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js';
+        script.defer = true;
+        script.async = true;
+        script.setAttribute('data-brothers-onesignal', '1');
+        script.onerror = () => {
+          window.clearTimeout(timeout);
+          done(null);
+        };
+        document.head.appendChild(script);
+      }
+    });
+  })();
+
+  return oneSignalWebInitPromise;
+}
+
 export function getBrowserPermissionState(): NotificationPermission | 'unsupported' {
+  const bridge = getNativeBridge();
+  if (bridge?.getPermissionStatus) {
+    try {
+      const status = String(bridge.getPermissionStatus() || '').toLowerCase();
+      if (status === 'granted' || status === 'denied' || status === 'default') {
+        return status;
+      }
+    } catch {
+      // Fall through to web check
+    }
+  }
+  const os = getInjectedOneSignal();
+  if (os?.Notifications && typeof os.Notifications.permission === 'boolean') {
+    return os.Notifications.permission ? 'granted' : 'default';
+  }
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return 'unsupported';
   }
   return Notification.permission;
 }
 
-export async function isFcmEnvironmentSupported(): Promise<boolean> {
+export async function isWebFcmSupported(): Promise<boolean> {
   try {
     if (
       typeof window === 'undefined' ||
@@ -109,6 +355,77 @@ export async function isFcmEnvironmentSupported(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export async function getPushEnvironmentInfo(): Promise<PushEnvironmentInfo> {
+  const isAndroidWv = isAndroidWebViewEnvironment();
+  const bridge = getNativeBridge();
+
+  if (bridge) {
+    let bridgeOk = true;
+    try {
+      if (typeof bridge.isSupported === 'function') {
+        bridgeOk = Boolean(bridge.isSupported());
+      }
+    } catch {
+      bridgeOk = true;
+    }
+    if (bridgeOk) {
+      return {
+        mode: 'android-bridge',
+        supported: true,
+        isAndroidWebView: true,
+        providerLabel: 'Android Native Push',
+        detailMessage: 'অ্যান্ড্রয়েড অ্যাপের নেটিভ পুশ নোটিফিকেশন সক্রিয় আছে।',
+      };
+    }
+  }
+
+  const loadedOneSignal = await ensureOneSignalWebSdk();
+  if (loadedOneSignal) {
+    return {
+      mode: 'onesignal-sdk',
+      supported: true,
+      isAndroidWebView: isAndroidWv,
+      providerLabel: 'OneSignal Push',
+      detailMessage: 'OneSignal পুশ নোটিফিকেশন সংযোগ সক্রিয় আছে।',
+    };
+  }
+
+  const webSupported = await isWebFcmSupported();
+  if (webSupported) {
+    return {
+      mode: 'web-fcm',
+      supported: true,
+      isAndroidWebView: isAndroidWv,
+      providerLabel: 'Web FCM Push',
+      detailMessage: '',
+    };
+  }
+
+  if (isAndroidWv) {
+    return {
+      mode: 'webview-no-bridge',
+      supported: false,
+      isAndroidWebView: true,
+      providerLabel: 'Android APK WebView',
+      detailMessage:
+        'অ্যান্ড্রয়েড APK WebView-তে ব্রাউজারের সাধারণ ওয়েব পুশ কাজ করে না। অ্যাপ বন্ধ অবস্থায় মেসেজ নোটিফিকেশন পেতে APK বিল্ডে নেটিভ Android FCM অথবা OneSignal ব্রিজ যুক্ত থাকতে হবে।',
+    };
+  }
+
+  return {
+    mode: 'unsupported',
+    supported: false,
+    isAndroidWebView: false,
+    providerLabel: 'Unsupported',
+    detailMessage: 'এই ব্রাউজার বা পরিবেশে পুশ নোটিফিকেশন সমর্থিত নয় (HTTPS ব্রাউজার বা Android অ্যাপ ব্যবহার করুন)।',
+  };
+}
+
+export async function isFcmEnvironmentSupported(): Promise<boolean> {
+  const info = await getPushEnvironmentInfo();
+  return info.supported;
 }
 
 export async function getPushNotificationPreference(uid: string): Promise<boolean> {
@@ -144,13 +461,189 @@ export async function setPushNotificationPreference(
   }
 }
 
+export async function saveDeviceTokenToFirestore(
+  uid: string,
+  token: string,
+  platform: 'web' | 'android'
+): Promise<string> {
+  const tokenId = await hashTokenToId(token);
+  const tokenRef = doc(db, 'users', uid, 'fcmTokens', tokenId);
+  const existingSnap = await getDoc(tokenRef);
+  const ua = (typeof navigator !== 'undefined' ? navigator.userAgent : '').slice(0, 200);
+
+  if (existingSnap.exists()) {
+    await updateDoc(tokenRef, {
+      token: token.slice(0, 512),
+      platform,
+      enabled: true,
+      userAgent: ua,
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    await setDoc(tokenRef, {
+      token: token.slice(0, 512),
+      platform,
+      enabled: true,
+      userAgent: ua,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  safeStorageSet(`${TOKEN_STORAGE_PREFIX}${uid}`, tokenId);
+  await setPushNotificationPreference(uid, true);
+  return tokenId;
+}
+
+export async function syncPushUserSession(uid: string): Promise<void> {
+  if (!uid) return;
+  const bridge = getNativeBridge();
+  if (bridge) {
+    try {
+      bridge.setExternalUserId?.(uid);
+      bridge.setOneSignalUser?.(uid);
+      const maybeToken = await Promise.resolve(bridge.getFcmToken?.() || null);
+      if (typeof maybeToken === 'string' && maybeToken.trim().length >= 20) {
+        await saveDeviceTokenToFirestore(uid, maybeToken.trim(), 'android');
+      }
+    } catch (err) {
+      console.warn('Native Android push session sync skipped:', err);
+    }
+  }
+
+  const os = (await ensureOneSignalWebSdk()) || getInjectedOneSignal();
+  if (os) {
+    try {
+      if (typeof os.login === 'function') {
+        await os.login(uid);
+      } else if (typeof os.setExternalUserId === 'function') {
+        os.setExternalUserId(uid);
+      }
+    } catch (err) {
+      console.warn('OneSignal user login sync skipped:', err);
+    }
+  }
+}
+
+export async function clearPushUserSession(uid?: string): Promise<void> {
+  const bridge = getNativeBridge();
+  if (bridge) {
+    try {
+      bridge.clearExternalUserId?.();
+      bridge.removeExternalUserId?.();
+      bridge.logoutOneSignalUser?.();
+    } catch {
+      // Ignore native bridge cleanup errors
+    }
+  }
+
+  const os = getInjectedOneSignal();
+  if (os) {
+    try {
+      if (typeof os.logout === 'function') {
+        await os.logout();
+      } else if (typeof os.removeExternalUserId === 'function') {
+        os.removeExternalUserId();
+      }
+    } catch {
+      // Ignore OneSignal logout errors
+    }
+  }
+
+  if (uid) {
+    const savedTokenId = safeStorageGet(`${TOKEN_STORAGE_PREFIX}${uid}`);
+    if (savedTokenId) {
+      try {
+        await updateDoc(doc(db, 'users', uid, 'fcmTokens', savedTokenId), {
+          enabled: false,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Ignore if doc already removed or unavailable
+      }
+    }
+  }
+}
+
 export async function registerDeviceForPush(
   uid: string,
   requestPermissionIfDefault: boolean
 ): Promise<FcmRegistrationResult> {
-  const supported = await isFcmEnvironmentSupported();
-  if (!supported) {
-    return { ok: false, reason: 'unsupported' };
+  const env = await getPushEnvironmentInfo();
+
+  if (env.mode === 'android-bridge') {
+    const bridge = getNativeBridge()!;
+    try {
+      let perm = getBrowserPermissionState();
+      if (perm !== 'granted' && requestPermissionIfDefault && bridge.requestPermission) {
+        const res = await Promise.resolve(bridge.requestPermission());
+        if (res === true || res === 'granted') {
+          perm = 'granted';
+        } else if (res === false || res === 'denied') {
+          perm = 'denied';
+        } else {
+          perm = getBrowserPermissionState();
+        }
+      }
+
+      if (perm === 'denied') {
+        return { ok: false, mode: 'android-bridge', reason: 'permission-denied' };
+      }
+
+      await syncPushUserSession(uid);
+      const token = await Promise.resolve(
+        bridge.getFcmToken?.() || bridge.getOneSignalId?.() || null
+      );
+      if (typeof token === 'string' && token.trim().length >= 20) {
+        const tokenId = await saveDeviceTokenToFirestore(uid, token.trim(), 'android');
+        return { ok: true, mode: 'android-bridge', tokenId };
+      }
+
+      await setPushNotificationPreference(uid, true);
+      return { ok: true, mode: 'android-bridge' };
+    } catch (err) {
+      console.warn('Android bridge push registration failed:', err);
+      return { ok: false, mode: 'android-bridge', reason: 'error' };
+    }
+  }
+
+  if (env.mode === 'onesignal-sdk') {
+    const os = getInjectedOneSignal()!;
+    try {
+      if (requestPermissionIfDefault) {
+        if (os.Notifications?.requestPermission) {
+          const granted = await os.Notifications.requestPermission();
+          if (granted === false) {
+            return { ok: false, mode: 'onesignal-sdk', reason: 'permission-denied' };
+          }
+        }
+        if (os.User?.PushSubscription?.optIn) {
+          await os.User.PushSubscription.optIn();
+        }
+      }
+
+      await syncPushUserSession(uid);
+      const subId = os.User?.PushSubscription?.id;
+      if (typeof subId === 'string' && subId.trim().length >= 20) {
+        const platform = env.isAndroidWebView ? 'android' : 'web';
+        const tokenId = await saveDeviceTokenToFirestore(uid, subId.trim(), platform);
+        return { ok: true, mode: 'onesignal-sdk', tokenId };
+      }
+
+      await setPushNotificationPreference(uid, true);
+      return { ok: true, mode: 'onesignal-sdk' };
+    } catch (err) {
+      console.warn('OneSignal push registration failed:', err);
+      return { ok: false, mode: 'onesignal-sdk', reason: 'error' };
+    }
+  }
+
+  if (env.mode === 'webview-no-bridge') {
+    return { ok: false, mode: 'webview-no-bridge', reason: 'webview-no-bridge' };
+  }
+
+  if (env.mode !== 'web-fcm') {
+    return { ok: false, mode: 'unsupported', reason: 'unsupported' };
   }
 
   let permission = Notification.permission;
@@ -159,15 +652,15 @@ export async function registerDeviceForPush(
   }
 
   if (permission === 'denied') {
-    return { ok: false, reason: 'permission-denied' };
+    return { ok: false, mode: 'web-fcm', reason: 'permission-denied' };
   }
   if (permission !== 'granted') {
-    return { ok: false, reason: 'permission-default' };
+    return { ok: false, mode: 'web-fcm', reason: 'permission-default' };
   }
 
   const vapidKey = getVapidKey();
   if (!vapidKey) {
-    return { ok: false, reason: 'missing-vapid-key' };
+    return { ok: false, mode: 'web-fcm', reason: 'missing-vapid-key' };
   }
 
   try {
@@ -181,40 +674,14 @@ export async function registerDeviceForPush(
     });
 
     if (!token || token.length < 20) {
-      return { ok: false, reason: 'error' };
+      return { ok: false, mode: 'web-fcm', reason: 'error' };
     }
 
-    const tokenId = await hashTokenToId(token);
-    const tokenRef = doc(db, 'users', uid, 'fcmTokens', tokenId);
-    const existingSnap = await getDoc(tokenRef);
-    const ua = navigator.userAgent.slice(0, 200);
-
-    if (existingSnap.exists()) {
-      await updateDoc(tokenRef, {
-        token: token.slice(0, 512),
-        platform: 'web',
-        enabled: true,
-        userAgent: ua,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await setDoc(tokenRef, {
-        token: token.slice(0, 512),
-        platform: 'web',
-        enabled: true,
-        userAgent: ua,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    safeStorageSet(`${TOKEN_STORAGE_PREFIX}${uid}`, tokenId);
-    await setPushNotificationPreference(uid, true);
-
-    return { ok: true, tokenId };
+    const tokenId = await saveDeviceTokenToFirestore(uid, token, 'web');
+    return { ok: true, mode: 'web-fcm', tokenId };
   } catch (err) {
     console.warn('FCM token registration failed:', err);
-    return { ok: false, reason: 'error' };
+    return { ok: false, mode: 'web-fcm', reason: 'error' };
   }
 }
 
@@ -226,6 +693,8 @@ export async function unregisterDevicePush(uid: string): Promise<void> {
     console.warn('Failed to update push preference:', err);
   }
 
+  await clearPushUserSession(uid);
+
   const savedTokenId = safeStorageGet(`${TOKEN_STORAGE_PREFIX}${uid}`);
   if (savedTokenId) {
     try {
@@ -236,8 +705,17 @@ export async function unregisterDevicePush(uid: string): Promise<void> {
     safeStorageRemove(`${TOKEN_STORAGE_PREFIX}${uid}`);
   }
 
+  const os = getInjectedOneSignal();
+  if (os?.User?.PushSubscription?.optOut) {
+    try {
+      await os.User.PushSubscription.optOut();
+    } catch {
+      // Ignore opt-out errors
+    }
+  }
+
   try {
-    const supported = await isFcmEnvironmentSupported();
+    const supported = await isWebFcmSupported();
     if (supported) {
       const messaging = getMessaging();
       await deleteToken(messaging);
@@ -250,7 +728,7 @@ export async function unregisterDevicePush(uid: string): Promise<void> {
 export async function subscribeForegroundPushMessages(
   onChatMessage: (payload: ForegroundChatPushPayload) => void
 ): Promise<() => void> {
-  const supported = await isFcmEnvironmentSupported();
+  const supported = await isWebFcmSupported();
   if (!supported || !getVapidKey()) {
     return () => {};
   }
@@ -271,5 +749,49 @@ export async function subscribeForegroundPushMessages(
     return unsub;
   } catch {
     return () => {};
+  }
+}
+
+export async function notifyNewChatMessage(params: {
+  messageId: string;
+  conversationId: string;
+  senderId: string;
+  receiverId: string;
+  senderName?: string;
+  senderPhoto?: string;
+  preview: string;
+}): Promise<void> {
+  if (!params.receiverId || params.receiverId === params.senderId) return;
+  const user = auth.currentUser;
+  if (!user || user.uid !== params.senderId) return;
+
+  try {
+    const idToken = await user.getIdToken();
+    const baseUrl = getPushApiBaseUrl();
+    const endpoint = `${baseUrl}/api/push/notify-message`;
+
+    await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        messageId: params.messageId,
+        conversationId: params.conversationId,
+        receiverId: params.receiverId,
+        senderName: (params.senderName || user.displayName || '').slice(0, 60),
+        senderPhoto:
+          params.senderPhoto && params.senderPhoto.startsWith('https://')
+            ? params.senderPhoto
+            : user.photoURL && user.photoURL.startsWith('https://')
+            ? user.photoURL
+            : '',
+        preview: params.preview.slice(0, 180),
+      }),
+    });
+  } catch (err) {
+    // Non-blocking: chat delivery in Firestore already succeeded
+    console.warn('Background push dispatch skipped:', err);
   }
 }

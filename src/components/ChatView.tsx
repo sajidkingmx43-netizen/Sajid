@@ -197,6 +197,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
       await sendChatMessage({
         currentUserId: currentUser.uid,
         friendId: activeFriendId,
+        senderName: currentUser.displayName,
+        senderPhoto: currentUser.photoURL,
         existingConversation: activeConversation,
         text: textToSend,
         imageFile: fileToSend,

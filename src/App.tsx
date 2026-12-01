@@ -33,10 +33,13 @@ import {
   updateUserPresence,
 } from './services/brothersApi';
 import {
+  clearPushUserSession,
   getBrowserPermissionState,
   getPushNotificationPreference,
   registerDeviceForPush,
+  saveDeviceTokenToFirestore,
   subscribeForegroundPushMessages,
+  syncPushUserSession,
   type ForegroundChatPushPayload,
 } from './services/fcm';
 import type {
@@ -224,12 +227,43 @@ function BrothersApp() {
     }
   }, []);
 
-  // Refresh/sync FCM token on session start if user already enabled push notifications
+  useEffect(() => {
+    window.__brothersOnNotificationTap = (senderId: string) => {
+      if (typeof senderId === 'string' && senderId.trim()) {
+        setPendingPushChatId(senderId.trim());
+      }
+    };
+    const handlePopState = () => {
+      try {
+        const chatParam = new URLSearchParams(window.location.search).get('chat');
+        if (chatParam && chatParam.trim()) {
+          setPendingPushChatId(chatParam.trim());
+        }
+      } catch {
+        // Ignore URL parsing errors
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      delete window.__brothersOnNotificationTap;
+    };
+  }, []);
+
+  // Refresh/sync FCM, OneSignal, or native Android push session on login
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
     const uid = firebaseUser.uid;
     let active = true;
+
+    window.__brothersOnNativeFcmToken = (token: string) => {
+      if (active && typeof token === 'string' && token.trim().length >= 20) {
+        void saveDeviceTokenToFirestore(uid, token.trim(), 'android').catch(() => {});
+      }
+    };
+
     const syncFcm = async () => {
+      await syncPushUserSession(uid);
       const pref = await getPushNotificationPreference(uid);
       if (!active || !pref) return;
       if (getBrowserPermissionState() === 'granted') {
@@ -239,6 +273,7 @@ function BrothersApp() {
     void syncFcm();
     return () => {
       active = false;
+      delete window.__brothersOnNativeFcmToken;
     };
   }, [authReady, firebaseUser]);
 
@@ -386,6 +421,7 @@ function BrothersApp() {
 
   const handleSignOut = async () => {
     if (firebaseUser) {
+      await clearPushUserSession(firebaseUser.uid);
       await updateUserPresence(firebaseUser.uid, false);
     }
     await signOut(auth);
