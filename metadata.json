@@ -1,0 +1,6 @@
+{
+  "name": "brothers",
+  "description": "brothers — বন্ধুদের সাথে যুক্ত থাকার আধুনিক, পরিষ্কার নীল-সাদা সোশ্যাল মিডিয়া অ্যাপ।",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
