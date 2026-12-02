@@ -16,8 +16,13 @@ import {
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { getDownloadURL, ref, uploadBytes } from 'firebase/storage';
-import { db, handleFirestoreError, OperationType, storage } from '../firebase';
+import {
+  db,
+  handleFirestoreError,
+  isFirestoreBackgroundWritesPaused,
+  noteFirestoreWriteResult,
+  OperationType,
+} from '../firebase';
 import { notifyNewChatMessage } from './fcm';
 import type {
   ChatMessage,
@@ -29,6 +34,15 @@ import type {
   UserPublic,
 } from '../types';
 import { compressImageToAssets, COVER_PRESETS } from '../utils/image';
+import {
+  deleteStorageUrlQuietly,
+  generateVideoThumbnail,
+  inferVideoContentType,
+  inferVideoExtension,
+  uploadMediaToStorage,
+  validateImageFile,
+  validateVideoFile,
+} from '../utils/media';
 
 const clampStr = (value: string, max: number) => value.trim().slice(0, max);
 
@@ -37,7 +51,11 @@ export function getPairId(uidA: string, uidB: string): { pairId: string; users: 
   return { pairId: `${sorted[0]}_${sorted[1]}`, users: sorted };
 }
 
-export async function ensureUserProfile(user: User, preferredName?: string): Promise<UserPublic> {
+export async function ensureUserProfile(
+  user: User,
+  preferredName?: string,
+  createIfMissing = true
+): Promise<UserPublic> {
   const userPath = `users/${user.uid}`;
   const userRef = doc(db, 'users', user.uid);
   try {
@@ -77,6 +95,19 @@ export async function ensureUserProfile(user: User, preferredName?: string): Pro
       user.photoURL && user.photoURL.length <= 450000 ? user.photoURL : '';
     const defaultCover = COVER_PRESETS[0].url;
 
+    const fallbackProfile: UserPublic = {
+      uid: user.uid,
+      displayName: safeName,
+      bio: 'brothers কমিউনিটিতে স্বাগতম!',
+      photoURL: safePhoto,
+      coverURL: defaultCover,
+      isPublic: true,
+    };
+
+    if (!createIfMissing || isFirestoreBackgroundWritesPaused()) {
+      return fallbackProfile;
+    }
+
     const batch = writeBatch(db);
     const profilePayload = {
       uid: user.uid,
@@ -99,14 +130,7 @@ export async function ensureUserProfile(user: User, preferredName?: string): Pro
 
     await batch.commit();
 
-    return {
-      uid: user.uid,
-      displayName: safeName,
-      bio: 'brothers কমিউনিটিতে স্বাগতম!',
-      photoURL: safePhoto,
-      coverURL: defaultCover,
-      isPublic: true,
-    };
+    return fallbackProfile;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, userPath);
   }
@@ -146,23 +170,82 @@ export async function updateUserProfile(
 export async function createPost(
   author: UserPublic,
   text: string,
-  imageURL: string
+  imageURL: string,
+  options?: {
+    imageFile?: File | null;
+    videoFile?: File | null;
+    videoThumbURL?: string;
+    onProgress?: (percent: number) => void;
+  }
 ): Promise<void> {
   const path = 'posts';
-  try {
-    const safeText = text.trim().slice(0, 2000);
-    const safeImage = imageURL.slice(0, 500000);
-    if (!safeText && !safeImage) {
-      throw new Error('পোস্ট করার জন্য কিছু লিখুন অথবা একটি ছবি যুক্ত করুন।');
-    }
+  const safeText = text.trim().slice(0, 2000);
+  const imageFile = options?.imageFile ?? null;
+  const videoFile = options?.videoFile ?? null;
+  const initialImage = imageURL.slice(0, 500000);
 
-    const postRef = doc(collection(db, 'posts'));
+  if (videoFile) {
+    validateVideoFile(videoFile);
+  } else if (imageFile) {
+    validateImageFile(imageFile);
+  }
+
+  if (!safeText && !initialImage && !imageFile && !videoFile) {
+    throw new Error('পোস্ট করার জন্য কিছু লিখুন অথবা ছবি বা ভিডিও যুক্ত করুন।');
+  }
+
+  const postRef = doc(collection(db, 'posts'));
+  let finalImageURL = initialImage;
+  let finalVideoURL = '';
+  let finalVideoThumbURL = (options?.videoThumbURL || '').slice(0, 140000);
+  let mediaType: 'text' | 'image' | 'video' = 'text';
+
+  if (videoFile) {
+    mediaType = 'video';
+    finalImageURL = '';
+    if (!finalVideoThumbURL) {
+      finalVideoThumbURL = (await generateVideoThumbnail(videoFile)).slice(0, 140000);
+    }
+    const ext = inferVideoExtension(videoFile);
+    finalVideoURL = await uploadMediaToStorage({
+      storagePath: `post_media/${author.uid}/${postRef.id}_video.${ext}`,
+      fileOrBlob: videoFile,
+      contentType: inferVideoContentType(videoFile),
+      onProgress: options?.onProgress,
+    });
+  } else if (imageFile) {
+    mediaType = 'image';
+    const { blob, dataUrl } = await compressImageToAssets(imageFile, 1280, 420000);
+    try {
+      finalImageURL = await uploadMediaToStorage({
+        storagePath: `post_media/${author.uid}/${postRef.id}_photo.jpg`,
+        fileOrBlob: blob,
+        contentType: 'image/jpeg',
+        onProgress: options?.onProgress,
+      });
+    } catch (storageErr) {
+      console.warn('Firebase Storage unavailable for post photo, using compressed fallback:', storageErr);
+      finalImageURL = dataUrl.slice(0, 500000);
+      options?.onProgress?.(100);
+    }
+  } else if (finalImageURL) {
+    mediaType = 'image';
+  }
+
+  try {
     await setDoc(postRef, {
       authorId: author.uid,
       authorName: clampStr(author.displayName, 60) || 'সদস্য',
       authorPhoto: author.photoURL.slice(0, 450000),
       text: safeText,
-      imageURL: safeImage,
+      imageURL: finalImageURL,
+      ...(finalVideoURL
+        ? {
+            videoURL: finalVideoURL,
+            videoThumbURL: finalVideoThumbURL,
+          }
+        : {}),
+      mediaType,
       visibility: 'public',
       likesCount: 0,
       commentsCount: 0,
@@ -170,14 +253,22 @@ export async function createPost(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (finalVideoURL) {
+      void deleteStorageUrlQuietly(finalVideoURL);
+    }
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
 
-export async function deletePost(postId: string): Promise<void> {
+export async function deletePost(postOrId: string | Post): Promise<void> {
+  const postId = typeof postOrId === 'string' ? postOrId : postOrId.id;
   const path = `posts/${postId}`;
   try {
     await deleteDoc(doc(db, 'posts', postId));
+    if (typeof postOrId !== 'string') {
+      void deleteStorageUrlQuietly(postOrId.videoURL);
+      void deleteStorageUrlQuietly(postOrId.imageURL);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -551,15 +642,53 @@ export function subscribeNotifications(
 
 // --- Presence & Private Messenger APIs ---
 
+const PRESENCE_REFRESH_MS = 5 * 60 * 1000;
+const PRESENCE_STORAGE_KEY = 'brothers_last_presence_state';
+
+function readSavedPresence(): { uid: string; isOnline: boolean; at: number } | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(PRESENCE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { uid?: string; isOnline?: boolean; at?: number };
+    if (typeof parsed.uid === 'string' && typeof parsed.isOnline === 'boolean' && typeof parsed.at === 'number') {
+      return { uid: parsed.uid, isOnline: parsed.isOnline, at: parsed.at };
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
 export async function updateUserPresence(uid: string, isOnline: boolean): Promise<void> {
-  if (!uid) return;
+  if (!uid || isFirestoreBackgroundWritesPaused()) return;
+  const now = Date.now();
+  const prev = readSavedPresence();
+  if (
+    prev &&
+    prev.uid === uid &&
+    prev.isOnline === isOnline &&
+    now - prev.at < PRESENCE_REFRESH_MS
+  ) {
+    return;
+  }
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PRESENCE_STORAGE_KEY, JSON.stringify({ uid, isOnline, at: now }));
+    }
+  } catch {
+    // Ignore storage write errors
+  }
+
   try {
     await updateDoc(doc(db, 'users', uid), {
       isOnline,
       lastSeen: serverTimestamp(),
     });
   } catch (error) {
-    // Non-blocking presence update; log quietly if offline
+    noteFirestoreWriteResult(error);
+    // Non-blocking presence update; log quietly if offline or quota exhausted
     console.warn('Presence update skipped:', error);
   }
 }
@@ -621,7 +750,8 @@ const inFlightReadKeys = new Set<string>();
 
 export async function openOrCreateConversation(
   currentUserId: string,
-  friendId: string
+  friendId: string,
+  createIfMissing = true
 ): Promise<Conversation> {
   if (!currentUserId || !friendId || currentUserId === friendId) {
     throw new Error('অবৈধ চ্যাট অংশগ্রহণকারী।');
@@ -645,6 +775,21 @@ export async function openOrCreateConversation(
 
     if (snap.exists()) {
       return snap.data() as Conversation;
+    }
+
+    const emptyConversation: Conversation = {
+      conversationId: pairId,
+      participants: users,
+      lastMessage: '',
+      lastMessageSenderId: '',
+      unreadCounts: {
+        [users[0]]: 0,
+        [users[1]]: 0,
+      },
+    };
+
+    if (!createIfMissing || isFirestoreBackgroundWritesPaused()) {
+      return emptyConversation;
     }
 
     const payload = {
@@ -674,16 +819,7 @@ export async function openOrCreateConversation(
       handleFirestoreError(error, OperationType.CREATE, path);
     }
 
-    return {
-      conversationId: pairId,
-      participants: users,
-      lastMessage: '',
-      lastMessageSenderId: '',
-      unreadCounts: {
-        [users[0]]: 0,
-        [users[1]]: 0,
-      },
-    };
+    return emptyConversation;
   })();
 
   inFlightConversations.set(pairId, task);
@@ -702,35 +838,80 @@ export async function sendChatMessage(params: {
   existingConversation?: Conversation;
   text: string;
   imageFile?: File | null;
+  videoFile?: File | null;
+  videoThumbURL?: string;
+  messageId?: string;
+  onProgress?: (percent: number) => void;
 }): Promise<void> {
-  const { currentUserId, friendId, senderName, senderPhoto, existingConversation, text, imageFile } =
-    params;
+  const {
+    currentUserId,
+    friendId,
+    senderName,
+    senderPhoto,
+    existingConversation,
+    text,
+    imageFile,
+    videoFile,
+    videoThumbURL,
+    messageId,
+    onProgress,
+  } = params;
   const { pairId, users } = getPairId(currentUserId, friendId);
   const path = `messages`;
 
   const safeText = text.trim().slice(0, 2000);
-  if (!safeText && !imageFile) {
-    throw new Error('মেসেজ বা ছবি দিন।');
+  if (videoFile) {
+    validateVideoFile(videoFile);
+  } else if (imageFile) {
+    validateImageFile(imageFile);
+  }
+  if (!safeText && !imageFile && !videoFile) {
+    throw new Error('মেসেজ, ছবি অথবা ভিডিও দিন।');
+  }
+
+  const msgRef = messageId ? doc(db, 'messages', messageId) : doc(collection(db, 'messages'));
+  let finalImageURL = '';
+  let finalVideoURL = '';
+  let finalVideoThumbURL = (videoThumbURL || '').slice(0, 140000);
+  let mediaType: 'text' | 'image' | 'video' = 'text';
+
+  if (videoFile) {
+    mediaType = 'video';
+    if (!finalVideoThumbURL) {
+      finalVideoThumbURL = (await generateVideoThumbnail(videoFile)).slice(0, 140000);
+    }
+    const ext = inferVideoExtension(videoFile);
+    finalVideoURL = await uploadMediaToStorage({
+      storagePath: `chat_media/${pairId}/${currentUserId}/${msgRef.id}.${ext}`,
+      fileOrBlob: videoFile,
+      contentType: inferVideoContentType(videoFile),
+      onProgress,
+    });
+  } else if (imageFile) {
+    mediaType = 'image';
+    const { blob, dataUrl } = await compressImageToAssets(imageFile, 1080, 320000);
+    try {
+      finalImageURL = await uploadMediaToStorage({
+        storagePath: `chat_media/${pairId}/${currentUserId}/${msgRef.id}.jpg`,
+        fileOrBlob: blob,
+        contentType: 'image/jpeg',
+        onProgress,
+      });
+    } catch (storageErr) {
+      console.warn('Firebase Storage unavailable for chat photo, using compressed image fallback:', storageErr);
+      finalImageURL = dataUrl.slice(0, 500000);
+      onProgress?.(100);
+    }
   }
 
   try {
-    const msgRef = doc(collection(db, 'messages'));
-    let finalImageURL = '';
-
-    if (imageFile) {
-      const { blob, dataUrl } = await compressImageToAssets(imageFile, 960, 280000);
-      try {
-        const storageRef = ref(storage, `chat_images/${pairId}/${msgRef.id}.jpg`);
-        await uploadBytes(storageRef, blob, { contentType: 'image/jpeg' });
-        finalImageURL = await getDownloadURL(storageRef);
-      } catch (storageErr) {
-        console.warn('Firebase Storage unavailable, using compressed image fallback:', storageErr);
-        finalImageURL = dataUrl.slice(0, 500000);
-      }
-    }
-
     const preview = clampStr(
-      safeText || (finalImageURL ? '📷 ছবি পাঠিয়েছেন' : ''),
+      safeText ||
+        (finalVideoURL
+          ? '🎬 ভিডিও পাঠিয়েছেন'
+          : finalImageURL
+          ? '📷 ছবি পাঠিয়েছেন'
+          : ''),
       200
     );
 
@@ -755,6 +936,13 @@ export async function sendChatMessage(params: {
       senderId: currentUserId,
       text: safeText,
       imageURL: finalImageURL,
+      ...(finalVideoURL
+        ? {
+            videoURL: finalVideoURL,
+            videoThumbURL: finalVideoThumbURL,
+          }
+        : {}),
+      mediaType,
       createdAt: serverTimestamp(),
       isRead: false,
     });
@@ -771,6 +959,9 @@ export async function sendChatMessage(params: {
       preview,
     });
   } catch (error) {
+    if (finalVideoURL) {
+      void deleteStorageUrlQuietly(finalVideoURL);
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -785,7 +976,7 @@ export async function markConversationRead(
     .slice(0, 100);
   const hasUnreadCount = (conversation?.unreadCounts?.[currentUserId] ?? 0) > 0;
 
-  if (!hasUnreadCount && unreadMsgs.length === 0) return;
+  if ((!hasUnreadCount && unreadMsgs.length === 0) || isFirestoreBackgroundWritesPaused()) return;
 
   const lockKey = `${conversation?.conversationId ?? 'none'}:${currentUserId}:${unreadMsgs
     .map((m) => m.messageId)
@@ -832,7 +1023,12 @@ export async function deleteChatMessage(
         }
       } else if (conversation.lastMessageSenderId === message.senderId) {
         const nextPreview = clampStr(
-          latestRemaining.text || (latestRemaining.imageURL ? '📷 ছবি পাঠিয়েছেন' : ''),
+          latestRemaining.text ||
+            (latestRemaining.videoURL
+              ? '🎬 ভিডিও পাঠিয়েছেন'
+              : latestRemaining.imageURL
+              ? '📷 ছবি পাঠিয়েছেন'
+              : ''),
           200
         );
         batch.update(doc(db, 'conversations', conversation.conversationId), {
@@ -843,6 +1039,8 @@ export async function deleteChatMessage(
     }
 
     await batch.commit();
+    void deleteStorageUrlQuietly(message.videoURL);
+    void deleteStorageUrlQuietly(message.imageURL);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

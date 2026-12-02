@@ -224,7 +224,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       />
 
       {/* Profile Header Card */}
-      <div className="bg-white border border-slate-200/80 rounded-2xl overflow-hidden shadow-xs">
+      <div className="bg-white border border-slate-200/85 rounded-2xl overflow-hidden shadow-xs">
         {/* Cover Photo */}
         <div className="relative h-44 sm:h-56 bg-gradient-to-br from-blue-600 to-blue-800">
           <ResilientImage

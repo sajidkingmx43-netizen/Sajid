@@ -59,7 +59,7 @@ export const DIRTY_DOZEN_TESTS: DirtyDozenCase[] = [
     collection: 'posts/p1',
     operation: 'create',
     expected: 'PERMISSION_DENIED',
-    reason: 'isValidPost requires text.size() > 0 || imageURL.size() > 0',
+    reason: 'isValidPost requires text.size() > 0 || imageURL.size() > 0 || videoURL.size() > 0',
   },
   {
     id: 7,
@@ -103,10 +103,10 @@ export const DIRTY_DOZEN_TESTS: DirtyDozenCase[] = [
   },
   {
     id: 12,
-    name: 'ID Poisoning',
+    name: 'ID & Raw Video Poisoning',
     collection: 'posts/invalid!@#id',
     operation: 'create',
     expected: 'PERMISSION_DENIED',
-    reason: 'isValidId() regex ^[a-zA-Z0-9_\\-]+$ rejects special characters and >128 char IDs',
+    reason: 'isValidId() rejects special characters and isValidPost/isValidMessage enforce https:// + <=2048 chars on videoURL',
   },
 ];

@@ -2,6 +2,8 @@ import type { Timestamp } from 'firebase/firestore';
 
 export type NavTab = 'home' | 'friends' | 'chat' | 'notifications' | 'profile';
 
+export type MediaType = 'text' | 'image' | 'video';
+
 export interface UserPublic {
   uid: string;
   displayName: string;
@@ -22,6 +24,9 @@ export interface Post {
   authorPhoto: string;
   text: string;
   imageURL: string;
+  videoURL?: string;
+  videoThumbURL?: string;
+  mediaType?: MediaType;
   visibility: 'public';
   likesCount: number;
   commentsCount: number;
@@ -82,6 +87,9 @@ export interface ChatMessage {
   senderId: string;
   text: string;
   imageURL: string;
+  videoURL?: string;
+  videoThumbURL?: string;
+  mediaType?: MediaType;
   createdAt?: Timestamp;
   isRead: boolean;
 }

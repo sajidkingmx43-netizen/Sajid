@@ -86,7 +86,17 @@ service cloud.firestore {
         && data.text.size() <= 2000
         && data.imageURL is string
         && data.imageURL.size() <= 500000
-        && (data.text.size() > 0 || data.imageURL.size() > 0)
+        && (!('videoURL' in data) || (
+          data.videoURL is string
+          && data.videoURL.size() <= 2048
+          && (data.videoURL.size() == 0 || data.videoURL.matches('^https://.*'))
+        ))
+        && (!('videoThumbURL' in data) || (data.videoThumbURL is string && data.videoThumbURL.size() <= 150000))
+        && (!('mediaType' in data) || (
+          data.mediaType is string
+          && (data.mediaType == 'text' || data.mediaType == 'image' || data.mediaType == 'video')
+        ))
+        && (data.text.size() > 0 || data.imageURL.size() > 0 || ('videoURL' in data && data.videoURL.size() > 0))
         && data.visibility is string
         && data.visibility == 'public'
         && data.likesCount is int
@@ -219,7 +229,17 @@ service cloud.firestore {
         && data.text.size() <= 2000
         && data.imageURL is string
         && data.imageURL.size() <= 500000
-        && (data.text.size() > 0 || data.imageURL.size() > 0)
+        && (!('videoURL' in data) || (
+          data.videoURL is string
+          && data.videoURL.size() <= 2048
+          && (data.videoURL.size() == 0 || data.videoURL.matches('^https://.*'))
+        ))
+        && (!('videoThumbURL' in data) || (data.videoThumbURL is string && data.videoThumbURL.size() <= 150000))
+        && (!('mediaType' in data) || (
+          data.mediaType is string
+          && (data.mediaType == 'text' || data.mediaType == 'image' || data.mediaType == 'video')
+        ))
+        && (data.text.size() > 0 || data.imageURL.size() > 0 || ('videoURL' in data && data.videoURL.size() > 0))
         && data.isRead is bool
         && data.createdAt is timestamp;
     }
@@ -319,7 +339,7 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && isValidId(postId)
         && incoming().keys().hasAll(['authorId', 'authorName', 'authorPhoto', 'text', 'imageURL', 'visibility', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['authorId', 'authorName', 'authorPhoto', 'text', 'imageURL', 'visibility', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['authorId', 'authorName', 'authorPhoto', 'text', 'imageURL', 'videoURL', 'videoThumbURL', 'mediaType', 'visibility', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt'])
         && isValidPost(incoming())
         && incoming().authorId == request.auth.uid
         && incoming().likesCount == 0
@@ -340,7 +360,7 @@ service cloud.firestore {
             && incoming().likesCount == existing().likesCount
             && incoming().commentsCount == existing().commentsCount
             && incoming().updatedAt == request.time
-            && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'imageURL', 'authorName', 'authorPhoto', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'imageURL', 'videoURL', 'videoThumbURL', 'mediaType', 'authorName', 'authorPhoto', 'updatedAt'])
           )
           ||
           (
@@ -553,7 +573,7 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && isValidId(messageId)
         && incoming().keys().hasAll(['messageId', 'conversationId', 'participants', 'senderId', 'text', 'imageURL', 'createdAt', 'isRead'])
-        && incoming().keys().hasOnly(['messageId', 'conversationId', 'participants', 'senderId', 'text', 'imageURL', 'createdAt', 'isRead'])
+        && incoming().keys().hasOnly(['messageId', 'conversationId', 'participants', 'senderId', 'text', 'imageURL', 'videoURL', 'videoThumbURL', 'mediaType', 'createdAt', 'isRead'])
         && isValidMessage(incoming(), messageId)
         && incoming().senderId == request.auth.uid
         && request.auth.uid in incoming().participants

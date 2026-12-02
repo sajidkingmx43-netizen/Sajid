@@ -137,6 +137,20 @@
           "minLength": 0,
           "maxLength": 500000
         },
+        "videoURL": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "videoThumbURL": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 150000
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["text", "image", "video"]
+        },
         "visibility": {
           "type": "string",
           "enum": ["public"]
@@ -387,6 +401,20 @@
           "type": "string",
           "minLength": 0,
           "maxLength": 500000
+        },
+        "videoURL": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "videoThumbURL": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 150000
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["text", "image", "video"]
         },
         "createdAt": {
           "type": "string",

@@ -37,6 +37,7 @@ import {
   getBrowserPermissionState,
   getPushNotificationPreference,
   registerDeviceForPush,
+  requestNotificationPermissionOnceAfterLogin,
   saveDeviceTokenToFirestore,
   subscribeForegroundPushMessages,
   syncPushUserSession,
@@ -96,9 +97,8 @@ function BrothersApp() {
         setFirebaseUser(user);
         if (user) {
           try {
-            const profile = await ensureUserProfile(user);
+            const profile = await ensureUserProfile(user, undefined, false);
             setCurrentUser(profile);
-            void updateUserPresence(user.uid, true);
           } catch (err) {
             console.error('Failed to ensure profile:', err);
           }
@@ -127,36 +127,7 @@ function BrothersApp() {
     };
   }, []);
 
-  // Real-time online/offline presence heartbeat & lifecycle
-  useEffect(() => {
-    if (!authReady || !firebaseUser) return;
-
-    const uid = firebaseUser.uid;
-    void updateUserPresence(uid, true);
-
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void updateUserPresence(uid, true);
-      }
-    }, 60000);
-
-    const handleVisibility = () => {
-      void updateUserPresence(uid, document.visibilityState === 'visible');
-    };
-
-    const handlePageHide = () => {
-      void updateUserPresence(uid, false);
-    };
-
-    document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('pagehide', handlePageHide);
-
-    return () => {
-      window.clearInterval(interval);
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('pagehide', handlePageHide);
-    };
-  }, [authReady, firebaseUser]);
+  // Avoid automatic background presence writes on mount/interval/visibility to preserve Firestore daily write quota
 
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
@@ -265,9 +236,11 @@ function BrothersApp() {
     const syncFcm = async () => {
       await syncPushUserSession(uid);
       const pref = await getPushNotificationPreference(uid);
-      if (!active || !pref) return;
-      if (getBrowserPermissionState() === 'granted') {
+      if (!active) return;
+      if (pref && getBrowserPermissionState() === 'granted') {
         await registerDeviceForPush(uid, false);
+      } else {
+        await requestNotificationPermissionOnceAfterLogin(uid);
       }
     };
     void syncFcm();
@@ -665,7 +638,7 @@ function BrothersApp() {
                     <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
                       {feedFilter === 'friends'
                         ? 'নতুন বন্ধু যোগ করুন অথবা ওপরের বক্সে আপনার প্রথম পোস্ট লিখুন।'
-                        : 'ওপরের বক্সে লেখা বা ছবি দিয়ে প্রথম পোস্টটি শেয়ার করুন!'}
+                        : 'ওপরের বক্সে লেখা, ছবি বা ভিডিও দিয়ে প্রথম পোস্টটি শেয়ার করুন!'}
                     </p>
                   </div>
                 ) : (

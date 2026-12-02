@@ -98,11 +98,59 @@ export interface FirestoreErrorInfo {
   };
 }
 
+const QUOTA_PAUSE_STORAGE_KEY = 'brothers_firestore_write_pause_until';
+let writeQuotaPausedUntil = (() => {
+  try {
+    if (typeof localStorage === 'undefined') return 0;
+    const raw = Number(localStorage.getItem(QUOTA_PAUSE_STORAGE_KEY) || '0');
+    return Number.isFinite(raw) ? raw : 0;
+  } catch {
+    return 0;
+  }
+})();
+
+export function isQuotaExceededError(error: unknown): boolean {
+  if (!error) return false;
+  const code = typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : '';
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('Quota limit exceeded') ||
+    msg.includes('Quota exceeded')
+  );
+}
+
+export function noteFirestoreWriteResult(error?: unknown): void {
+  if (isQuotaExceededError(error)) {
+    writeQuotaPausedUntil = Date.now() + 30 * 60 * 1000;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(QUOTA_PAUSE_STORAGE_KEY, String(writeQuotaPausedUntil));
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+export function isFirestoreBackgroundWritesPaused(): boolean {
+  return Date.now() < writeQuotaPausedUntil;
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
+  if (isQuotaExceededError(error)) {
+    noteFirestoreWriteResult(error);
+    console.warn('Firestore daily free quota exceeded at path:', path);
+    throw new Error(
+      'আজকের ফ্রি ডেটাবেস রাইট কোটা শেষ হয়ে গেছে। আগামীকাল কোটা রিসেট হলে আবার চেষ্টা করুন।'
+    );
+  }
+
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {

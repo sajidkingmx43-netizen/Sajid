@@ -14,7 +14,12 @@ import {
   onMessage,
   type MessagePayload,
 } from 'firebase/messaging';
-import { auth, db } from '../firebase';
+import {
+  auth,
+  db,
+  isFirestoreBackgroundWritesPaused,
+  noteFirestoreWriteResult,
+} from '../firebase';
 
 export type PushChannelMode =
   | 'android-bridge'
@@ -56,7 +61,9 @@ interface NativeAndroidPushBridge {
   isSupported?: () => boolean;
   getPlatform?: () => string;
   getPermissionStatus?: () => string;
+  hasPromptedBefore?: () => boolean;
   requestPermission?: () => unknown;
+  openNotificationSettings?: () => void;
   getFcmToken?: () => string | null | Promise<string | null>;
   setExternalUserId?: (uid: string) => void;
   clearExternalUserId?: () => void;
@@ -100,10 +107,12 @@ declare global {
     OneSignalDeferred?: Array<(os: OneSignalLike) => void | Promise<void>>;
     __brothersOnNativeFcmToken?: (token: string) => void;
     __brothersOnNotificationTap?: (senderId: string) => void;
+    __brothersOnNativePermissionResult?: (status: string) => void;
   }
 }
 
 const TOKEN_STORAGE_PREFIX = 'brothers_fcm_token_id_';
+const PROMPTED_STORAGE_PREFIX = 'brothers_push_prompted_';
 
 function safeStorageGet(key: string): string | null {
   try {
@@ -443,12 +452,17 @@ export async function setPushNotificationPreference(
   uid: string,
   enabled: boolean
 ): Promise<void> {
-  if (!uid) return;
+  if (!uid || isFirestoreBackgroundWritesPaused()) return;
   const ref = doc(db, 'users', uid, 'private', 'info');
   try {
-    await updateDoc(ref, { pushNotificationsEnabled: enabled });
-  } catch {
-    // Private info doc may not exist yet for very old accounts
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      if (Boolean(snap.data()?.pushNotificationsEnabled) === enabled) {
+        return;
+      }
+      await updateDoc(ref, { pushNotificationsEnabled: enabled });
+      return;
+    }
     await setDoc(
       ref,
       {
@@ -458,6 +472,9 @@ export async function setPushNotificationPreference(
       },
       { merge: true }
     );
+  } catch (err) {
+    noteFirestoreWriteResult(err);
+    throw err;
   }
 }
 
@@ -467,31 +484,61 @@ export async function saveDeviceTokenToFirestore(
   platform: 'web' | 'android'
 ): Promise<string> {
   const tokenId = await hashTokenToId(token);
-  const tokenRef = doc(db, 'users', uid, 'fcmTokens', tokenId);
-  const existingSnap = await getDoc(tokenRef);
-  const ua = (typeof navigator !== 'undefined' ? navigator.userAgent : '').slice(0, 200);
-
-  if (existingSnap.exists()) {
-    await updateDoc(tokenRef, {
-      token: token.slice(0, 512),
-      platform,
-      enabled: true,
-      userAgent: ua,
-      updatedAt: serverTimestamp(),
-    });
-  } else {
-    await setDoc(tokenRef, {
-      token: token.slice(0, 512),
-      platform,
-      enabled: true,
-      userAgent: ua,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+  safeStorageSet(`${TOKEN_STORAGE_PREFIX}${uid}`, tokenId);
+  if (isFirestoreBackgroundWritesPaused()) {
+    return tokenId;
   }
 
-  safeStorageSet(`${TOKEN_STORAGE_PREFIX}${uid}`, tokenId);
-  await setPushNotificationPreference(uid, true);
+  const trimmedToken = token.slice(0, 512);
+  const tokenRef = doc(db, 'users', uid, 'fcmTokens', tokenId);
+  const ua = (typeof navigator !== 'undefined' ? navigator.userAgent : '').slice(0, 200);
+
+  try {
+    const existingSnap = await getDoc(tokenRef);
+    if (existingSnap.exists()) {
+      const existing = existingSnap.data() as {
+        token?: string;
+        platform?: string;
+        enabled?: boolean;
+        updatedAt?: { toMillis?: () => number };
+      };
+      const updatedMs = existing.updatedAt?.toMillis?.() ?? 0;
+      const isFresh = updatedMs > 0 && Date.now() - updatedMs < 24 * 60 * 60 * 1000;
+      if (
+        existing.token === trimmedToken &&
+        existing.platform === platform &&
+        existing.enabled === true &&
+        isFresh
+      ) {
+        return tokenId;
+      }
+
+      await updateDoc(tokenRef, {
+        token: trimmedToken,
+        platform,
+        enabled: true,
+        userAgent: ua,
+        updatedAt: serverTimestamp(),
+      });
+      if (!existing.enabled) {
+        await setPushNotificationPreference(uid, true);
+      }
+    } else {
+      await setDoc(tokenRef, {
+        token: trimmedToken,
+        platform,
+        enabled: true,
+        userAgent: ua,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await setPushNotificationPreference(uid, true);
+    }
+  } catch (err) {
+    noteFirestoreWriteResult(err);
+    throw err;
+  }
+
   return tokenId;
 }
 
@@ -565,6 +612,102 @@ export async function clearPushUserSession(uid?: string): Promise<void> {
   }
 }
 
+export function canOpenNativeNotificationSettings(): boolean {
+  const bridge = getNativeBridge();
+  return Boolean(bridge && typeof bridge.openNotificationSettings === 'function');
+}
+
+export function openNativeNotificationSettings(): boolean {
+  const bridge = getNativeBridge();
+  if (bridge && typeof bridge.openNotificationSettings === 'function') {
+    try {
+      bridge.openNotificationSettings();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function waitForNativePermissionResult(
+  bridge: NativeAndroidPushBridge
+): Promise<'granted' | 'denied' | 'default'> {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined') {
+      resolve('default');
+      return;
+    }
+    let settled = false;
+    const prevCallback = window.__brothersOnNativePermissionResult;
+    const finish = (status: 'granted' | 'denied' | 'default') => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      window.clearInterval(pollId);
+      window.__brothersOnNativePermissionResult = prevCallback;
+      resolve(status);
+    };
+
+    window.__brothersOnNativePermissionResult = (rawStatus: string) => {
+      prevCallback?.(rawStatus);
+      const norm = String(rawStatus || '').toLowerCase();
+      if (norm === 'granted') finish('granted');
+      else if (norm === 'denied') finish('denied');
+      else finish('default');
+    };
+
+    const pollId = window.setInterval(() => {
+      try {
+        const cur = String(bridge.getPermissionStatus?.() || '').toLowerCase();
+        if (cur === 'granted') finish('granted');
+        else if (cur === 'denied') finish('denied');
+      } catch {
+        // Ignore bridge polling errors
+      }
+    }, 500);
+
+    const timeoutId = window.setTimeout(() => {
+      const cur = String(bridge.getPermissionStatus?.() || '').toLowerCase();
+      if (cur === 'granted') finish('granted');
+      else if (cur === 'denied') finish('denied');
+      else finish('default');
+    }, 30000);
+  });
+}
+
+export async function requestNotificationPermissionOnceAfterLogin(uid: string): Promise<void> {
+  if (!uid) return;
+  const storageKey = `${PROMPTED_STORAGE_PREFIX}${uid}`;
+  if (safeStorageGet(storageKey) === '1') {
+    return;
+  }
+
+  const bridge = getNativeBridge();
+  if (bridge?.hasPromptedBefore?.()) {
+    safeStorageSet(storageKey, '1');
+    return;
+  }
+
+  const env = await getPushEnvironmentInfo();
+  if (env.mode !== 'android-bridge' && env.mode !== 'onesignal-sdk') {
+    return;
+  }
+
+  const perm = getBrowserPermissionState();
+  if (perm !== 'default') {
+    safeStorageSet(storageKey, '1');
+    if (perm === 'granted') {
+      await registerDeviceForPush(uid, false);
+    }
+    return;
+  }
+
+  // Record immediately so permission prompt is never shown repeatedly
+  safeStorageSet(storageKey, '1');
+  await registerDeviceForPush(uid, true);
+}
+
 export async function registerDeviceForPush(
   uid: string,
   requestPermissionIfDefault: boolean
@@ -575,19 +718,26 @@ export async function registerDeviceForPush(
     const bridge = getNativeBridge()!;
     try {
       let perm = getBrowserPermissionState();
-      if (perm !== 'granted' && requestPermissionIfDefault && bridge.requestPermission) {
+      if (perm !== 'granted' && perm !== 'denied' && requestPermissionIfDefault && bridge.requestPermission) {
+        safeStorageSet(`${PROMPTED_STORAGE_PREFIX}${uid}`, '1');
         const res = await Promise.resolve(bridge.requestPermission());
         if (res === true || res === 'granted') {
           perm = 'granted';
         } else if (res === false || res === 'denied') {
           perm = 'denied';
+        } else if (res === 'pending' || res === 'default') {
+          perm = await waitForNativePermissionResult(bridge);
         } else {
           perm = getBrowserPermissionState();
         }
       }
 
       if (perm === 'denied') {
+        await setPushNotificationPreference(uid, false).catch(() => {});
         return { ok: false, mode: 'android-bridge', reason: 'permission-denied' };
+      }
+      if (perm !== 'granted') {
+        return { ok: false, mode: 'android-bridge', reason: 'permission-default' };
       }
 
       await syncPushUserSession(uid);
@@ -595,11 +745,19 @@ export async function registerDeviceForPush(
         bridge.getFcmToken?.() || bridge.getOneSignalId?.() || null
       );
       if (typeof token === 'string' && token.trim().length >= 20) {
-        const tokenId = await saveDeviceTokenToFirestore(uid, token.trim(), 'android');
+        const trimmed = token.trim();
+        const prevTokenId = safeStorageGet(`${TOKEN_STORAGE_PREFIX}${uid}`);
+        const candidateId = await hashTokenToId(trimmed);
+        if (!requestPermissionIfDefault && prevTokenId === candidateId) {
+          return { ok: true, mode: 'android-bridge', tokenId: prevTokenId };
+        }
+        const tokenId = await saveDeviceTokenToFirestore(uid, trimmed, 'android');
         return { ok: true, mode: 'android-bridge', tokenId };
       }
 
-      await setPushNotificationPreference(uid, true);
+      if (requestPermissionIfDefault) {
+        await setPushNotificationPreference(uid, true);
+      }
       return { ok: true, mode: 'android-bridge' };
     } catch (err) {
       console.warn('Android bridge push registration failed:', err);
@@ -610,19 +768,38 @@ export async function registerDeviceForPush(
   if (env.mode === 'onesignal-sdk') {
     const os = getInjectedOneSignal()!;
     try {
-      if (requestPermissionIfDefault) {
+      let perm = getBrowserPermissionState();
+      if (perm !== 'granted' && requestPermissionIfDefault) {
+        safeStorageSet(`${PROMPTED_STORAGE_PREFIX}${uid}`, '1');
         if (os.Notifications?.requestPermission) {
           const granted = await os.Notifications.requestPermission();
           if (granted === false) {
+            await setPushNotificationPreference(uid, false).catch(() => {});
             return { ok: false, mode: 'onesignal-sdk', reason: 'permission-denied' };
           }
+          perm = granted ? 'granted' : getBrowserPermissionState();
         }
         if (os.User?.PushSubscription?.optIn) {
           await os.User.PushSubscription.optIn();
         }
       }
 
+      if (perm === 'denied') {
+        if (requestPermissionIfDefault) {
+          await setPushNotificationPreference(uid, false).catch(() => {});
+        }
+        return { ok: false, mode: 'onesignal-sdk', reason: 'permission-denied' };
+      }
+      if (perm !== 'granted') {
+        return { ok: false, mode: 'onesignal-sdk', reason: 'permission-default' };
+      }
+
       await syncPushUserSession(uid);
+      if (!requestPermissionIfDefault) {
+        // Silent boot sync already connected OneSignal.login(uid); avoid extra Firestore write
+        return { ok: true, mode: 'onesignal-sdk' };
+      }
+
       const subId = os.User?.PushSubscription?.id;
       if (typeof subId === 'string' && subId.trim().length >= 20) {
         const platform = env.isAndroidWebView ? 'android' : 'web';

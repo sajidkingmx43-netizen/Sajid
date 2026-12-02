@@ -2,12 +2,16 @@ package com.brothers.app
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -15,6 +19,8 @@ import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.google.firebase.messaging.FirebaseMessaging
 import com.onesignal.OneSignal
@@ -26,6 +32,9 @@ import org.json.JSONObject
 class MainActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_CHAT_SENDER_ID = "brothers_chat_sender_id"
+        private const val PREFS_NAME = "brothers_push_prefs"
+        private const val KEY_NOTIF_PROMPTED = "notif_permission_prompted"
+        private const val KEY_NOTIF_DENIED = "notif_permission_denied"
         // Live published HTTPS BROTHERS web app URL
         private const val APP_BASE_URL = "https://ais-pre-5xi7yag7v4g4u3g7fcchaa-579575187890.asia-southeast1.run.app"
         private val VALID_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
@@ -34,12 +43,40 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private var cachedFcmToken: String? = null
     private var pendingChatSenderId: String? = null
+    private var permissionDialogOpen = false
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+    private val prefs by lazy {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val callback = filePathCallback
+        filePathCallback = null
+        if (callback == null) return@registerForActivityResult
+        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        callback.onReceiveValue(uris)
+    }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        permissionDialogOpen = false
+        prefs.edit()
+            .putBoolean(KEY_NOTIF_PROMPTED, true)
+            .putBoolean(KEY_NOTIF_DENIED, !granted)
+            .apply()
+
         if (granted) {
+            CoroutineScope(Dispatchers.Main).launch {
+                OneSignal.User.pushSubscription.optIn()
+            }
             fetchAndForwardFcmToken()
+            dispatchPermissionResultToWeb("granted")
+        } else {
+            dispatchPermissionResultToWeb("denied")
         }
     }
 
@@ -76,6 +113,38 @@ class MainActivity : AppCompatActivity() {
                         return false
                     }
                     return false
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    this@MainActivity.filePathCallback?.onReceiveValue(null)
+                    this@MainActivity.filePathCallback = filePathCallback
+
+                    val acceptTypes = fileChooserParams?.acceptTypes
+                        ?.filter { it.isNotBlank() }
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.toTypedArray()
+
+                    val pickIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = acceptTypes?.firstOrNull() ?: "*/*"
+                        if (acceptTypes != null && acceptTypes.size > 1) {
+                            putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes)
+                        }
+                    }
+
+                    return try {
+                        val chooser = Intent.createChooser(pickIntent, "ছবি বা ভিডিও নির্বাচন করুন")
+                        fileChooserLauncher.launch(chooser)
+                        true
+                    } catch (_: Exception) {
+                        this@MainActivity.filePathCallback = null
+                        false
+                    }
                 }
             }
         }
@@ -115,6 +184,33 @@ class MainActivity : AppCompatActivity() {
         return if (VALID_ID_REGEX.matches(raw)) raw else null
     }
 
+    private fun currentPermissionState(): String {
+        val notificationsEnabled = NotificationManagerCompat.from(this).areNotificationsEnabled()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return if (notificationsEnabled) "granted" else "denied"
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted && notificationsEnabled) {
+            return "granted"
+        }
+        if (granted && !notificationsEnabled) {
+            return "denied"
+        }
+        val alreadyPrompted = prefs.getBoolean(KEY_NOTIF_PROMPTED, false)
+        val wasDenied = prefs.getBoolean(KEY_NOTIF_DENIED, false)
+        val canShowRationale = ActivityCompat.shouldShowRequestPermissionRationale(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS
+        )
+        if (alreadyPrompted && wasDenied && !canShowRationale) {
+            return "denied"
+        }
+        return "default"
+    }
+
     private fun fetchAndForwardFcmToken() {
         FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
             if (!token.isNullOrBlank()) {
@@ -129,6 +225,16 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             webView.evaluateJavascript(
                 "window.__brothersOnNativeFcmToken && window.__brothersOnNativeFcmToken($quoted);",
+                null
+            )
+        }
+    }
+
+    private fun dispatchPermissionResultToWeb(status: String) {
+        val quoted = JSONObject.quote(status)
+        runOnUiThread {
+            webView.evaluateJavascript(
+                "window.__brothersOnNativePermissionResult && window.__brothersOnNativePermissionResult($quoted);",
                 null
             )
         }
@@ -153,36 +259,49 @@ class MainActivity : AppCompatActivity() {
         fun getPlatform(): String = "android"
 
         @JavascriptInterface
-        fun getPermissionStatus(): String {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                return "granted"
-            }
-            val granted = ContextCompat.checkSelfPermission(
-                this@MainActivity,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-            return if (granted) "granted" else "default"
-        }
+        fun getPermissionStatus(): String = currentPermissionState()
+
+        @JavascriptInterface
+        fun hasPromptedBefore(): Boolean = prefs.getBoolean(KEY_NOTIF_PROMPTED, false)
 
         @JavascriptInterface
         fun requestPermission(): String {
+            val status = currentPermissionState()
+            if (status == "granted") {
+                fetchAndForwardFcmToken()
+                dispatchPermissionResultToWeb("granted")
+                return "granted"
+            }
+            if (status == "denied") {
+                dispatchPermissionResultToWeb("denied")
+                return "denied"
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                val granted = ContextCompat.checkSelfPermission(
-                    this@MainActivity,
-                    Manifest.permission.POST_NOTIFICATIONS
-                ) == PackageManager.PERMISSION_GRANTED
-                if (!granted) {
+                if (!permissionDialogOpen) {
+                    permissionDialogOpen = true
                     runOnUiThread {
                         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }
-                    CoroutineScope(Dispatchers.Main).launch {
-                        OneSignal.Notifications.requestPermission(true)
-                    }
-                    return "default"
                 }
+                return "pending"
             }
-            fetchAndForwardFcmToken()
-            return "granted"
+            return "denied"
+        }
+
+        @JavascriptInterface
+        fun openNotificationSettings() {
+            runOnUiThread {
+                val intent = Intent().apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        action = Settings.ACTION_APP_NOTIFICATION_SETTINGS
+                        putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    } else {
+                        action = Settings.ACTION_APPLICATION_DETAILS_SETTINGS
+                        data = Uri.fromParts("package", packageName, null)
+                    }
+                }
+                startActivity(intent)
+            }
         }
 
         @JavascriptInterface

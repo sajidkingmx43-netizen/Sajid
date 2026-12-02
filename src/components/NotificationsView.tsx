@@ -11,9 +11,11 @@ import {
 } from 'lucide-react';
 import { markAllNotificationsRead, markNotificationRead } from '../services/brothersApi';
 import {
+  canOpenNativeNotificationSettings,
   getBrowserPermissionState,
   getPushEnvironmentInfo,
   getPushNotificationPreference,
+  openNativeNotificationSettings,
   registerDeviceForPush,
   unregisterDevicePush,
 } from '../services/fcm';
@@ -45,6 +47,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
   const [pushNote, setPushNote] = useState('');
+  const [permissionDenied, setPermissionDenied] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -63,6 +66,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         const perm = getBrowserPermissionState();
         const isNativeOrOneSignal =
           env.mode === 'android-bridge' || env.mode === 'onesignal-sdk';
+        setPermissionDenied(perm === 'denied');
         setPushEnabled(pref && (perm === 'granted' || (isNativeOrOneSignal && perm !== 'denied')));
         if (perm === 'denied') {
           setPushNote('ডিভাইসে নোটিফিকেশন ব্লক করা আছে। অ্যাপ/ব্রাউজার সেটিংস থেকে Allow করুন।');
@@ -72,8 +76,15 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
       }
     };
     void loadStatus();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void loadStatus();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       active = false;
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [currentUserId]);
 
@@ -85,15 +96,22 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
       if (pushEnabled) {
         await unregisterDevicePush(currentUserId);
         setPushEnabled(false);
+        setPermissionDenied(false);
         setPushNote('মেসেজ পুশ নোটিফিকেশন বন্ধ করা হয়েছে।');
       } else {
         const res = await registerDeviceForPush(currentUserId, true);
         if (res.ok) {
           setPushEnabled(true);
+          setPermissionDenied(false);
           setPushNote('এই ডিভাইসে নতুন মেসেজের পুশ নোটিফিকেশন চালু হয়েছে।');
         } else if (res.reason === 'permission-denied') {
           setPushEnabled(false);
+          setPermissionDenied(true);
           setPushNote('নোটিফিকেশন অনুমতি ব্লক করা আছে। অ্যাপ/ব্রাউজার সেটিংস থেকে Allow করুন।');
+        } else if (res.reason === 'permission-default') {
+          setPushEnabled(false);
+          setPermissionDenied(false);
+          setPushNote('নোটিফিকেশন অনুমতি দেওয়া হয়নি। চালু করতে আবার "চালু করুন" চাপুন।');
         } else if (res.reason === 'missing-vapid-key') {
           setPushEnabled(false);
           setPushNote(
@@ -182,7 +200,18 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
             </button>
           </div>
           {pushNote && (
-            <p className="text-xs text-slate-600 mt-2.5 pl-13 leading-relaxed">{pushNote}</p>
+            <div className="mt-2.5 pl-13 flex flex-wrap items-center gap-2">
+              <p className="text-xs text-slate-600 leading-relaxed">{pushNote}</p>
+              {permissionDenied && canOpenNativeNotificationSettings() && (
+                <button
+                  type="button"
+                  onClick={() => openNativeNotificationSettings()}
+                  className="text-xs font-semibold text-blue-600 hover:underline"
+                >
+                  সেটিংস খুলুন
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}
