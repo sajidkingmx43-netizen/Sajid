@@ -1,15 +1,29 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import {
+  AlertCircle,
   Bell,
+  Clapperboard,
+  Film,
+  Hash,
   Home,
+  Image as ImageIcon,
+  Languages,
   LogOut,
   MessageCircle,
+  Moon,
+  RefreshCw,
+  Search,
+  Settings,
+  ShieldCheck,
+  Sun,
   User as UserIcon,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
+import { motion } from 'motion/react';
+import { AdminModerationView } from './components/AdminModerationView';
 import { AuthScreen } from './components/AuthScreen';
 import { Avatar } from './components/Avatar';
 import { ChatView } from './components/ChatView';
@@ -19,17 +33,28 @@ import { FriendsView } from './components/FriendsView';
 import { NotificationsView } from './components/NotificationsView';
 import { PostCard } from './components/PostCard';
 import { ProfileView } from './components/ProfileView';
-import { auth } from './firebase';
+import { ReelsView } from './components/ReelsView';
+import { SettingsView } from './components/SettingsView';
+import { SplashScreen } from './components/SplashScreen';
+import { StoriesBar } from './components/StoriesBar';
+import { auth, firebaseInitError } from './firebase';
 import {
+  buildFallbackUserProfile,
+  checkIsUserAdmin,
   ensureUserProfile,
   getPairId,
+  markMessagesDelivered,
   sendFriendRequest,
   subscribeConversations,
+  subscribeFollows,
   subscribeFriendships,
   subscribeNotifications,
   subscribePosts,
   subscribePublicUsers,
+  subscribeSavedPostIds,
   subscribeUserMessages,
+  subscribeVideoPosts,
+  toggleSavePost,
   updateUserPresence,
 } from './services/brothersApi';
 import {
@@ -39,6 +64,7 @@ import {
   registerDeviceForPush,
   requestNotificationPermissionOnceAfterLogin,
   saveDeviceTokenToFirestore,
+  setActivePushConversation,
   subscribeForegroundPushMessages,
   syncPushUserSession,
   type ForegroundChatPushPayload,
@@ -46,33 +72,66 @@ import {
 import type {
   ChatMessage,
   Conversation,
+  FollowEdge,
   Friendship,
   NavTab,
   NotificationItem,
   Post,
   UserPublic,
 } from './types';
-import { BRAND_EMBLEM, toBanglaNumber } from './utils/image';
+import { AppPreferencesProvider, useAppPreferences } from './utils/i18n';
+import { BRAND_EMBLEM } from './utils/image';
 
-function BrothersApp() {
+interface BrothersAppProps {
+  splashActive: boolean;
+  onAuthReady: () => void;
+}
+
+function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
+  const { t, num, theme, toggleTheme, lang, toggleLang } = useAppPreferences();
+
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [currentUser, setCurrentUser] = useState<UserPublic | null>(null);
+  const [authError, setAuthError] = useState<string>(() => firebaseInitError || '');
+  const [profileUser, setProfileUser] = useState<UserPublic | null>(null);
+  const currentUser = useMemo(
+    () => profileUser || (firebaseUser ? buildFallbackUserProfile(firebaseUser) : null),
+    [profileUser, firebaseUser]
+  );
 
   const [allUsers, setAllUsers] = useState<UserPublic[]>([]);
   const [posts, setPosts] = useState<Post[]>([]);
+  const [videoPosts, setVideoPosts] = useState<Post[]>([]);
+  const [postLimit, setPostLimit] = useState(40);
+  const [feedLoading, setFeedLoading] = useState(true);
+  const [feedError, setFeedError] = useState('');
+  const [syncWarning, setSyncWarning] = useState('');
+  const [subscriptionsRetryKey, setSubscriptionsRetryKey] = useState(0);
   const [friendships, setFriendships] = useState<Friendship[]>([]);
+  const [follows, setFollows] = useState<FollowEdge[]>([]);
+  const [savedPostIds, setSavedPostIds] = useState<Set<string>>(() => new Set());
+  const [isAdmin, setIsAdmin] = useState(false);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
 
   const [activeTab, setActiveTab] = useState<NavTab>('home');
-  const [feedFilter, setFeedFilter] = useState<'all' | 'friends'>('all');
+  const [feedFilter, setFeedFilter] = useState<'all' | 'following' | 'friends' | 'photos' | 'videos'>('all');
+  const [feedSearchQuery, setFeedSearchQuery] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [globalSearchQuery, setGlobalSearchQuery] = useState('');
+  const [reelsSearchSeed, setReelsSearchSeed] = useState('');
   const [viewedUserId, setViewedUserId] = useState<string | null>(null);
   const [activeChatFriendId, setActiveChatFriendId] = useState<string | null>(null);
   const [quickAddBusyId, setQuickAddBusyId] = useState<string | null>(null);
+  const composerRef = useRef<HTMLFormElement | null>(null);
   const [pendingPushChatId, setPendingPushChatId] = useState<string | null>(() => {
     try {
+      const nativePending = window.__brothersPendingChatTarget;
+      if (typeof nativePending === 'string' && nativePending.trim()) {
+        delete window.__brothersPendingChatTarget;
+        return nativePending.trim();
+      }
       const params = new URLSearchParams(window.location.search);
       return params.get('chat');
     } catch {
@@ -82,78 +141,170 @@ function BrothersApp() {
   const [foregroundBanner, setForegroundBanner] = useState<ForegroundChatPushPayload | null>(null);
 
   useEffect(() => {
+    let mounted = true;
     let resolved = false;
-    const fallbackTimer = window.setTimeout(() => {
-      if (!resolved) {
-        setAuthReady(true);
-      }
-    }, 4000);
+    let activeUid: string | null = null;
 
-    const unsub = onAuthStateChanged(
-      auth,
-      async (user) => {
-        resolved = true;
-        window.clearTimeout(fallbackTimer);
-        setFirebaseUser(user);
-        if (user) {
-          try {
-            const profile = await ensureUserProfile(user, undefined, false);
-            setCurrentUser(profile);
-          } catch (err) {
-            console.error('Failed to ensure profile:', err);
-          }
-        } else {
-          setCurrentUser(null);
-          setAllUsers([]);
-          setPosts([]);
-          setFriendships([]);
-          setNotifications([]);
-          setConversations([]);
-          setMessages([]);
-          setActiveChatFriendId(null);
-        }
-        setAuthReady(true);
-      },
-      (err) => {
-        resolved = true;
-        window.clearTimeout(fallbackTimer);
-        console.error('Firebase auth state error:', err);
-        setAuthReady(true);
-      }
-    );
-    return () => {
-      window.clearTimeout(fallbackTimer);
-      unsub();
+    const markAuthSettled = () => {
+      if (!mounted) return;
+      resolved = true;
+      setAuthReady(true);
+      onAuthReady();
     };
-  }, []);
 
-  // Avoid automatic background presence writes on mount/interval/visibility to preserve Firestore daily write quota
+    const fallbackTimer = window.setTimeout(() => {
+      if (!resolved && mounted) {
+        if (firebaseInitError) {
+          setAuthError(firebaseInitError);
+        }
+        markAuthSettled();
+      }
+    }, 2500);
+
+    let unsub: (() => void) | undefined;
+    try {
+      unsub = onAuthStateChanged(
+        auth,
+        (user) => {
+          if (!mounted) return;
+          window.clearTimeout(fallbackTimer);
+          activeUid = user ? user.uid : null;
+          setFirebaseUser(user);
+
+          if (user) {
+            const fallbackProfile = buildFallbackUserProfile(user);
+            setProfileUser((prev) =>
+              prev && prev.uid === user.uid ? prev : fallbackProfile
+            );
+            setAuthError('');
+            markAuthSettled();
+
+            // Hydrate and auto-repair user profile & admin role without blocking login
+            void Promise.allSettled([
+              ensureUserProfile(user, undefined, true, false),
+              checkIsUserAdmin(user),
+            ]).then(([profileRes, adminRes]) => {
+              if (!mounted || activeUid !== user.uid) return;
+              if (profileRes.status === 'fulfilled' && profileRes.value) {
+                setProfileUser(profileRes.value);
+              }
+              if (adminRes.status === 'fulfilled') {
+                setIsAdmin(Boolean(adminRes.value));
+              }
+            });
+          } else {
+            setProfileUser(null);
+            setAllUsers([]);
+            setPosts([]);
+            setVideoPosts([]);
+            setFeedLoading(false);
+            setFeedError('');
+            setSyncWarning('');
+            setPostLimit(40);
+            setFriendships([]);
+            setFollows([]);
+            setSavedPostIds(new Set());
+            setIsAdmin(false);
+            setNotifications([]);
+            setConversations([]);
+            setMessages([]);
+            setActiveChatFriendId(null);
+            setReelsSearchSeed('');
+            markAuthSettled();
+          }
+        },
+        (err) => {
+          if (!mounted) return;
+          window.clearTimeout(fallbackTimer);
+          console.error('Firebase auth state error:', err);
+          setAuthError(
+            err instanceof Error
+              ? err.message
+              : 'Authentication service could not initialize.'
+          );
+          markAuthSettled();
+        }
+      );
+    } catch (err) {
+      window.clearTimeout(fallbackTimer);
+      console.error('Failed to attach auth state listener:', err);
+      setAuthError(
+        err instanceof Error ? err.message : 'Authentication initialization failed.'
+      );
+      markAuthSettled();
+    }
+
+    return () => {
+      mounted = false;
+      window.clearTimeout(fallbackTimer);
+      if (unsub) {
+        unsub();
+      }
+    };
+  }, [onAuthReady]);
 
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
+
+    const handleSyncError = (err: Error) => {
+      setSyncWarning((prev) => prev || err.message);
+    };
 
     const unsubUsers = subscribePublicUsers((users) => {
       setAllUsers(users);
       const me = users.find((u) => u.uid === firebaseUser.uid);
       if (me) {
-        setCurrentUser(me);
+        setProfileUser(me);
       }
-    });
-    const unsubPosts = subscribePosts(setPosts);
-    const unsubFriends = subscribeFriendships(firebaseUser.uid, setFriendships);
-    const unsubNotifs = subscribeNotifications(firebaseUser.uid, setNotifications);
-    const unsubConvs = subscribeConversations(firebaseUser.uid, setConversations);
-    const unsubMessages = subscribeUserMessages(firebaseUser.uid, setMessages);
+    }, handleSyncError);
+    const unsubFriends = subscribeFriendships(firebaseUser.uid, setFriendships, handleSyncError);
+    const unsubFollows = subscribeFollows(setFollows, handleSyncError);
+    const unsubSaved = subscribeSavedPostIds(firebaseUser.uid, setSavedPostIds, handleSyncError);
+    const unsubNotifs = subscribeNotifications(firebaseUser.uid, setNotifications, handleSyncError);
+    const unsubConvs = subscribeConversations(firebaseUser.uid, setConversations, handleSyncError);
+    const unsubMessages = subscribeUserMessages(firebaseUser.uid, setMessages, handleSyncError);
 
     return () => {
       unsubUsers();
-      unsubPosts();
       unsubFriends();
+      unsubFollows();
+      unsubSaved();
       unsubNotifs();
       unsubConvs();
       unsubMessages();
     };
-  }, [authReady, firebaseUser]);
+  }, [authReady, firebaseUser, subscriptionsRetryKey]);
+
+  useEffect(() => {
+    if (!authReady || !firebaseUser) return;
+    setFeedLoading(true);
+    setFeedError('');
+    const unsubPosts = subscribePosts(
+      (nextPosts) => {
+        setPosts(nextPosts);
+        setFeedLoading(false);
+        setFeedError('');
+      },
+      postLimit,
+      (err) => {
+        setFeedLoading(false);
+        setFeedError(err.message);
+      }
+    );
+    const unsubVideos = subscribeVideoPosts(
+      (nextVideos) => {
+        setVideoPosts(nextVideos);
+      },
+      40,
+      (err) => {
+        setSyncWarning((prev) => prev || err.message);
+      }
+    );
+    return () => {
+      unsubPosts();
+      unsubVideos();
+    };
+  }, [authReady, firebaseUser, postLimit, subscriptionsRetryKey]);
 
   // Open target chat when launched from a push notification (?chat=uid or Service Worker message)
   useEffect(() => {
@@ -180,9 +331,17 @@ function BrothersApp() {
       }
       const sw = navigator.serviceWorker;
       const handleSwMessage = (event: MessageEvent) => {
-        const data = event.data as { type?: string; senderId?: string } | undefined;
-        if (data?.type === 'BROTHERS_OPEN_CHAT' && data.senderId) {
-          setPendingPushChatId(data.senderId);
+        const data = event.data as
+          | { type?: string; senderId?: string; conversationId?: string }
+          | undefined;
+        if (data?.type === 'BROTHERS_OPEN_CHAT') {
+          const target =
+            data.conversationId?.startsWith('grp_')
+              ? data.conversationId
+              : data.senderId || data.conversationId;
+          if (target) {
+            setPendingPushChatId(target);
+          }
         }
       };
       sw.addEventListener('message', handleSwMessage);
@@ -199,9 +358,14 @@ function BrothersApp() {
   }, []);
 
   useEffect(() => {
-    window.__brothersOnNotificationTap = (senderId: string) => {
-      if (typeof senderId === 'string' && senderId.trim()) {
-        setPendingPushChatId(senderId.trim());
+    if (typeof window.__brothersPendingChatTarget === 'string' && window.__brothersPendingChatTarget.trim()) {
+      setPendingPushChatId(window.__brothersPendingChatTarget.trim());
+      delete window.__brothersPendingChatTarget;
+    }
+    window.__brothersOnNotificationTap = (targetId: string) => {
+      if (typeof targetId === 'string' && targetId.trim()) {
+        delete window.__brothersPendingChatTarget;
+        setPendingPushChatId(targetId.trim());
       }
     };
     const handlePopState = () => {
@@ -221,6 +385,17 @@ function BrothersApp() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!firebaseUser || activeTab !== 'chat' || !activeChatFriendId) {
+      setActivePushConversation(null, null);
+      return;
+    }
+    const convId = activeChatFriendId.startsWith('grp_')
+      ? activeChatFriendId
+      : getPairId(firebaseUser.uid, activeChatFriendId).pairId;
+    setActivePushConversation(convId, activeChatFriendId);
+  }, [firebaseUser, activeTab, activeChatFriendId]);
+
   // Refresh/sync FCM, OneSignal, or native Android push session on login
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
@@ -239,8 +414,6 @@ function BrothersApp() {
       if (!active) return;
       if (pref && getBrowserPermissionState() === 'granted') {
         await registerDeviceForPush(uid, false);
-      } else {
-        await requestNotificationPermissionOnceAfterLogin(uid);
       }
     };
     void syncFcm();
@@ -250,14 +423,44 @@ function BrothersApp() {
     };
   }, [authReady, firebaseUser]);
 
+  // Request OS notification permission only when user actually uses Notifications or Messages
+  useEffect(() => {
+    if (!authReady || !firebaseUser) return;
+    if (activeTab !== 'notifications' && activeTab !== 'chat') return;
+    void requestNotificationPermissionOnceAfterLogin(firebaseUser.uid);
+  }, [authReady, firebaseUser, activeTab]);
+
+  // Mark incoming messages as delivered while recipient is online in the app
+  useEffect(() => {
+    if (!authReady || !firebaseUser || messages.length === 0) return;
+    void markMessagesDelivered(firebaseUser.uid, messages);
+  }, [authReady, firebaseUser, messages]);
+
   // Handle foreground FCM notifications while app is open
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
     let cleanup = () => {};
     let cancelled = false;
+    const seenMessageIds = new Set<string>();
     void subscribeForegroundPushMessages((payload) => {
       if (cancelled || !payload.senderId || payload.senderId === firebaseUser.uid) return;
-      if (activeTab === 'chat' && activeChatFriendId === payload.senderId) {
+      if (payload.messageId) {
+        if (seenMessageIds.has(payload.messageId)) return;
+        seenMessageIds.add(payload.messageId);
+        if (seenMessageIds.size > 100) {
+          const oldest = seenMessageIds.values().next().value;
+          if (oldest) seenMessageIds.delete(oldest);
+        }
+      }
+      const isGroup = payload.conversationId?.startsWith('grp_');
+      const targetConv = conversations.find((c) => c.conversationId === payload.conversationId);
+      if (targetConv?.mutedBy?.[firebaseUser.uid]) return;
+      if (targetConv?.blockedBy && Object.values(targetConv.blockedBy).some(Boolean)) return;
+      if (
+        activeTab === 'chat' &&
+        ((isGroup && activeChatFriendId === payload.conversationId) ||
+          (!isGroup && activeChatFriendId === payload.senderId))
+      ) {
         return;
       }
       setForegroundBanner(payload);
@@ -272,7 +475,7 @@ function BrothersApp() {
       cancelled = true;
       cleanup();
     };
-  }, [authReady, firebaseUser, activeTab, activeChatFriendId]);
+  }, [authReady, firebaseUser, activeTab, activeChatFriendId, conversations]);
 
   useEffect(() => {
     if (!foregroundBanner) return;
@@ -300,6 +503,17 @@ function BrothersApp() {
     return set;
   }, [friendships, currentUser]);
 
+  const followingIds = useMemo(() => {
+    const set = new Set<string>();
+    if (!currentUser) return set;
+    for (const f of follows) {
+      if (f.followerId === currentUser.uid) {
+        set.add(f.followingId);
+      }
+    }
+    return set;
+  }, [follows, currentUser]);
+
   const pendingRequestCount = useMemo(() => {
     if (!currentUser) return 0;
     return friendships.filter(
@@ -314,18 +528,80 @@ function BrothersApp() {
 
   const unreadMessagesCount = useMemo(() => {
     if (!currentUser) return 0;
-    return conversations.reduce(
-      (sum, c) => sum + (c.unreadCounts?.[currentUser.uid] ?? 0),
-      0
-    );
+    return conversations.reduce((sum, c) => {
+      if (c.archivedBy?.[currentUser.uid]) return sum;
+      if (c.blockedBy && Object.values(c.blockedBy).some(Boolean)) return sum;
+      return sum + (c.unreadCounts?.[currentUser.uid] ?? 0);
+    }, 0);
   }, [conversations, currentUser]);
 
   const visiblePosts = useMemo(() => {
-    if (feedFilter === 'all' || !currentUser) return posts;
-    return posts.filter(
-      (p) => p.authorId === currentUser.uid || acceptedFriendIds.has(p.authorId)
-    );
-  }, [posts, feedFilter, currentUser, acceptedFriendIds]);
+    const q = feedSearchQuery.trim().toLowerCase();
+    return posts.filter((p) => {
+      if (feedFilter === 'friends' && currentUser) {
+        if (p.authorId !== currentUser.uid && !acceptedFriendIds.has(p.authorId)) {
+          return false;
+        }
+      } else if (feedFilter === 'following' && currentUser) {
+        if (p.authorId !== currentUser.uid && !followingIds.has(p.authorId)) {
+          return false;
+        }
+      } else if (feedFilter === 'photos') {
+        if (!p.imageURL || p.videoURL) return false;
+      } else if (feedFilter === 'videos') {
+        if (!p.videoURL) return false;
+      }
+      if (!q) return true;
+      const authorName = (allUsersMap.get(p.authorId)?.displayName || p.authorName).toLowerCase();
+      const text = (p.text || '').toLowerCase();
+      const tags = (p.hashtags || []).join(' ').toLowerCase();
+      return authorName.includes(q) || text.includes(q) || tags.includes(q);
+    });
+  }, [posts, feedFilter, feedSearchQuery, currentUser, acceptedFriendIds, followingIds, allUsersMap]);
+
+  const globalSearchResults = useMemo(() => {
+    const raw = globalSearchQuery.trim();
+    const q = raw.toLowerCase().replace(/^#/, '');
+    const people = allUsers
+      .filter((u) => {
+        if (currentUser && u.uid === currentUser.uid) return false;
+        if (!q) return true;
+        return u.displayName.toLowerCase().includes(q) || u.bio.toLowerCase().includes(q);
+      })
+      .slice(0, 6);
+
+    const tagCounts = new Map<string, number>();
+    for (const p of posts) {
+      const tags =
+        p.hashtags && p.hashtags.length > 0
+          ? p.hashtags
+          : (p.text.match(/#([\p{L}\p{N}_]{1,36})/gu) || []).map((tag) => tag.slice(1).toLowerCase());
+      for (const tag of tags) {
+        if (!q || tag.toLowerCase().includes(q)) {
+          tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+        }
+      }
+    }
+    const hashtags = Array.from(tagCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([tag, count]) => ({ tag, count }));
+
+    const matchedPosts = q
+      ? posts
+          .filter((p) => {
+            const authorName = (allUsersMap.get(p.authorId)?.displayName || p.authorName).toLowerCase();
+            return (
+              authorName.includes(q) ||
+              (p.text || '').toLowerCase().includes(q) ||
+              (p.hashtags || []).some((tag) => tag.toLowerCase().includes(q))
+            );
+          })
+          .slice(0, 5)
+      : [];
+
+    return { people, hashtags, matchedPosts };
+  }, [globalSearchQuery, allUsers, posts, allUsersMap, currentUser]);
 
   const suggestedPeople = useMemo(() => {
     if (!currentUser) return [];
@@ -372,11 +648,54 @@ function BrothersApp() {
     }
   };
 
+  const handleAddStoryClick = () => {
+    const formEl = composerRef.current;
+    if (!formEl) return;
+    try {
+      formEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } catch {
+      formEl.scrollIntoView();
+    }
+    const textarea = formEl.querySelector('textarea');
+    if (textarea) {
+      window.setTimeout(() => textarea.focus(), 180);
+    }
+  };
+
+  const handleToggleSavePost = (postId: string, currentlySaved: boolean) => {
+    if (!currentUser) return;
+    void toggleSavePost(currentUser.uid, postId, currentlySaved).catch((err) => {
+      setSyncWarning(
+        err instanceof Error ? err.message : t('পোস্ট সংরক্ষণ করা যায়নি।', 'Could not update saved post.')
+      );
+    });
+  };
+
+  const handleHashtagClick = (tag: string) => {
+    setViewedUserId(null);
+    setReelsSearchSeed(tag.startsWith('#') ? tag : `#${tag}`);
+    setActiveTab('reels');
+    try {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch {
+      window.scrollTo(0, 0);
+    }
+  };
+
+  const handlePostDeleted = (postId: string) => {
+    setPosts((prev) => prev.filter((p) => p.id !== postId));
+    setVideoPosts((prev) => prev.filter((p) => p.id !== postId));
+  };
+
   const handleQuickAddFriend = async (target: UserPublic) => {
     if (!currentUser) return;
     setQuickAddBusyId(target.uid);
     try {
       await sendFriendRequest(currentUser, target);
+    } catch (err) {
+      setSyncWarning(
+        err instanceof Error ? err.message : t('বন্ধুত্বের অনুরোধ পাঠানো যায়নি।', 'Could not send friend request.')
+      );
     } finally {
       setQuickAddBusyId(null);
     }
@@ -388,101 +707,233 @@ function BrothersApp() {
       setActiveTab('friends');
       return;
     }
+    if (item.type === 'follow' && item.actorId) {
+      handleOpenUserProfile(item.actorId);
+      return;
+    }
     setViewedUserId(null);
     setActiveTab('home');
   };
 
   const handleSignOut = async () => {
     if (firebaseUser) {
-      await clearPushUserSession(firebaseUser.uid);
-      await updateUserPresence(firebaseUser.uid, false);
+      await Promise.allSettled([
+        clearPushUserSession(firebaseUser.uid),
+        updateUserPresence(firebaseUser.uid, false),
+      ]);
     }
     await signOut(auth);
   };
 
   if (!authReady) {
+    if (splashActive) {
+      return <div aria-hidden="true" className="min-h-screen bg-[#081020]" />;
+    }
     return (
-      <div className="min-h-screen bg-[#F4F7FB] flex items-center justify-center">
-        <div className="text-center space-y-3">
-          <img
-            src={BRAND_EMBLEM}
-            alt="brothers"
-            referrerPolicy="no-referrer"
-            className="w-16 h-16 rounded-2xl mx-auto object-cover shadow-xs"
-          />
-          <p className="font-display text-xl font-extrabold text-blue-600">brothers</p>
+      <div className="min-h-screen bg-[#F4F8FF] dark:bg-[#081020] flex items-center justify-center p-6">
+        <div className="w-full max-w-sm brothers-surface rounded-3xl p-6 text-center">
+          <div className="w-10 h-10 mx-auto mb-4 rounded-full border-[3px] border-[#EAF2FF] dark:border-[#16243F] border-t-[#397BDB] animate-spin" />
+          <h2 className="text-base font-extrabold tracking-[0.08em] text-[#101D35] dark:text-white">
+            BROTHERS
+          </h2>
+          <p className="mt-1.5 text-xs text-[#101D35]/65 dark:text-[#EAF2FF]/70">
+            {authError || t('অ্যাকাউন্ট প্রস্তুত হচ্ছে...', 'Preparing your session...')}
+          </p>
+          {authError && (
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="mt-4 px-4 min-h-[40px] rounded-xl bg-[#397BDB] hover:bg-[#2F6AC2] text-white text-xs font-semibold"
+            >
+              {t('আবার চেষ্টা করুন', 'Retry')}
+            </button>
+          )}
         </div>
       </div>
     );
   }
 
   if (!firebaseUser || !currentUser) {
-    return <AuthScreen />;
+    return <AuthScreen startupError={authError} />;
   }
 
   const viewedUserProfile = viewedUserId ? allUsersMap.get(viewedUserId) : null;
 
-  const navItems: {
+  const isMobileActiveChat =
+    !viewedUserProfile && activeTab === 'chat' && Boolean(activeChatFriendId);
+
+  const hour = new Date().getHours();
+  const greetingPrefix =
+    hour < 12
+      ? t('শুভ সকাল', 'Good morning')
+      : hour < 17
+      ? t('শুভ অপরাহ্ন', 'Good afternoon')
+      : t('শুভ সন্ধ্যা', 'Good evening');
+  const firstName = currentUser.displayName.trim().split(/\s+/)[0] || currentUser.displayName;
+
+  const mobileNavItems: {
     id: NavTab;
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     badgeCount: number;
   }[] = [
-    { id: 'home', label: 'হোম', icon: Home, badgeCount: 0 },
-    { id: 'friends', label: 'বন্ধু', icon: Users, badgeCount: pendingRequestCount },
-    { id: 'chat', label: 'চ্যাট', icon: MessageCircle, badgeCount: unreadMessagesCount },
-    { id: 'notifications', label: 'নোটিফিকেশন', icon: Bell, badgeCount: unreadNotificationsCount },
-    { id: 'profile', label: 'প্রোফাইল', icon: UserIcon, badgeCount: 0 },
+    { id: 'home', label: t('হোম', 'Home'), icon: Home, badgeCount: 0 },
+    { id: 'friends', label: t('বন্ধু', 'Friends'), icon: Users, badgeCount: pendingRequestCount },
+    { id: 'reels', label: t('রিলস', 'Reels'), icon: Clapperboard, badgeCount: 0 },
+    {
+      id: 'notifications',
+      label: t('নোটিফিকেশন', 'Alerts'),
+      icon: Bell,
+      badgeCount: unreadNotificationsCount,
+    },
+    { id: 'profile', label: t('প্রোফাইল', 'Profile'), icon: UserIcon, badgeCount: 0 },
+  ];
+
+  const desktopNavItems: {
+    id: NavTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badgeCount: number;
+  }[] = [
+    { id: 'home', label: t('হোম', 'Home'), icon: Home, badgeCount: 0 },
+    { id: 'friends', label: t('বন্ধু', 'Friends'), icon: Users, badgeCount: pendingRequestCount },
+    { id: 'reels', label: t('রিলস', 'Reels'), icon: Clapperboard, badgeCount: 0 },
+    { id: 'chat', label: t('চ্যাট', 'Messages'), icon: MessageCircle, badgeCount: unreadMessagesCount },
+    {
+      id: 'notifications',
+      label: t('নোটিফিকেশন', 'Notifications'),
+      icon: Bell,
+      badgeCount: unreadNotificationsCount,
+    },
+    { id: 'profile', label: t('প্রোফাইল', 'Profile'), icon: UserIcon, badgeCount: 0 },
+  ];
+
+  const feedFilterTabs: {
+    id: 'all' | 'following' | 'friends' | 'photos' | 'videos';
+    label: string;
+    icon?: React.ComponentType<{ className?: string }>;
+  }[] = [
+    { id: 'all', label: t('সব পোস্ট', 'All') },
+    { id: 'following', label: t('ফলোয়িং', 'Following') },
+    { id: 'friends', label: t('বন্ধু', 'Friends') },
+    { id: 'photos', label: t('ছবি', 'Photos'), icon: ImageIcon },
+    { id: 'videos', label: t('ভিডিও', 'Videos'), icon: Film },
   ];
 
   return (
-    <div className="min-h-screen bg-[#F4F7FB] text-slate-900">
-      {/* Compact Sticky Top Bar */}
-      <header className="sticky top-0 z-30 h-12 bg-white/95 backdrop-blur-md border-b border-slate-200/80">
-        <div className="max-w-6xl mx-auto h-full px-4 flex items-center justify-between gap-4">
+    <div className="min-h-screen bg-[#F4F8FF] dark:bg-[#081020] text-[#101D35] dark:text-[#F1F6FF] transition-colors overflow-x-clip">
+      {/* Compact Glass Sticky Top Header */}
+      <header className="sticky top-0 z-30 pt-safe brothers-glass-header">
+        <div className="max-w-6xl mx-auto h-13 sm:h-14 px-3 sm:px-4 flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={() => handleTabSelect('home')}
-            className="flex items-center gap-2 whitespace-nowrap shrink-0 focus-visible:outline-none"
+            className="group flex items-center gap-2 sm:gap-2.5 whitespace-nowrap shrink-0 focus-visible:outline-none min-h-[44px]"
           >
-            <img
-              src={BRAND_EMBLEM}
-              alt="brothers"
-              referrerPolicy="no-referrer"
-              className="w-8 h-8 rounded-lg object-cover"
-            />
-            <span className="font-display text-xl font-extrabold tracking-tight text-blue-600">
-              brothers
+            <span className="p-0.5 rounded-xl bg-gradient-to-br from-[#397BDB]/30 via-[#EAF2FF]/60 to-[#101D35]/25 ring-1 ring-[#397BDB]/30 shadow-xs transition-transform duration-200 group-hover:scale-[1.03]">
+              <img
+                src={BRAND_EMBLEM}
+                alt="BROTHERS"
+                referrerPolicy="no-referrer"
+                className="w-7 h-7 sm:w-8 sm:h-8 rounded-[10px] object-cover"
+              />
+            </span>
+            <span className="font-display text-[18px] sm:text-[21px] font-black uppercase tracking-[0.09em] bg-gradient-to-r from-[#101D35] via-[#397BDB] to-[#101D35] dark:from-white dark:via-[#93C0FF] dark:to-[#EAF2FF] bg-clip-text text-transparent">
+              BROTHERS
             </span>
           </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => handleTabSelect('chat')}
-              aria-label="মেসেঞ্জার খুলুন"
-              className={`relative min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center transition-colors ${
-                activeTab === 'chat' && !viewedUserProfile
-                  ? 'bg-blue-50 text-blue-600'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-blue-600'
+              onClick={() => setSearchOpen(true)}
+              aria-label={t('খুঁজুন', 'Search')}
+              className="min-w-[40px] min-h-[40px] rounded-full bg-[#EAF2FF]/75 dark:bg-[#16243F] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] text-[#101D35] dark:text-[#EAF2FF] hover:text-[#397BDB] flex items-center justify-center transition-colors"
+            >
+              <Search className="w-[18px] h-[18px]" />
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleLang}
+              aria-label={t('ভাষা পরিবর্তন করুন', 'Switch language')}
+              title={t('Switch to English', 'বাংলায় দেখুন')}
+              className="hidden sm:inline-flex min-w-[40px] min-h-[40px] px-2.5 rounded-full bg-[#EAF2FF]/75 dark:bg-[#16243F] items-center justify-center gap-1 text-[11px] font-bold text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB] transition-colors"
+            >
+              <Languages className="w-3.5 h-3.5" />
+              <span>{lang === 'bn' ? 'EN' : 'বাং'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={theme === 'dark' ? t('লাইট মোড', 'Light mode') : t('ডার্ক মোড', 'Dark mode')}
+              className="hidden sm:flex min-w-[40px] min-h-[40px] rounded-full bg-[#EAF2FF]/75 dark:bg-[#16243F] items-center justify-center text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB] transition-colors"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleTabSelect('notifications')}
+              aria-label={t('নোটিফিকেশন দেখুন', 'Open notifications')}
+              className={`relative min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center transition-colors ${
+                activeTab === 'notifications' && !viewedUserProfile
+                  ? 'bg-[#397BDB] text-white shadow-xs'
+                  : 'bg-[#EAF2FF]/75 dark:bg-[#16243F] text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB]'
               }`}
             >
-              <MessageCircle className="w-5 h-5" />
-              {unreadMessagesCount > 0 && (
-                <span className="absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
-                  {toBanglaNumber(unreadMessagesCount)}
+              <Bell className="w-[18px] h-[18px]" />
+              {unreadNotificationsCount > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 min-w-[17px] h-[17px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums ring-2 ring-white dark:ring-[#0F1A2E]">
+                  {num(unreadNotificationsCount)}
                 </span>
               )}
             </button>
 
             <button
               type="button"
+              onClick={() => handleTabSelect('chat')}
+              aria-label={t('মেসেঞ্জার খুলুন', 'Open Messages')}
+              className={`relative min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center transition-colors ${
+                activeTab === 'chat' && !viewedUserProfile
+                  ? 'bg-[#397BDB] text-white shadow-xs'
+                  : 'bg-[#EAF2FF]/75 dark:bg-[#16243F] text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB]'
+              }`}
+            >
+              <MessageCircle className="w-[18px] h-[18px]" />
+              {unreadMessagesCount > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 min-w-[17px] h-[17px] px-1 rounded-full bg-[#397BDB] text-white text-[10px] font-bold flex items-center justify-center tabular-nums ring-2 ring-white dark:ring-[#0F1A2E]">
+                  {num(unreadMessagesCount)}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleTabSelect('settings')}
+              aria-label={t('সেটিংস ও নিরাপত্তা', 'Settings & Security')}
+              className={`hidden sm:flex min-w-[40px] min-h-[40px] rounded-full items-center justify-center transition-colors ${
+                activeTab === 'settings' && !viewedUserProfile
+                  ? 'bg-[#397BDB] text-white shadow-xs'
+                  : 'bg-[#EAF2FF]/75 dark:bg-[#16243F] text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB]'
+              }`}
+            >
+              <Settings className="w-[18px] h-[18px]" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => handleTabSelect('profile')}
-              className="flex items-center gap-2 min-h-[40px] pl-1.5 pr-2.5 rounded-xl hover:bg-slate-100 transition-colors"
-              aria-label="প্রোফাইল খুলুন"
+              className={`flex items-center gap-2 min-w-[40px] min-h-[40px] sm:pl-1 sm:pr-2.5 rounded-full transition-colors ${
+                activeTab === 'profile' && !viewedUserProfile
+                  ? 'ring-2 ring-[#397BDB]'
+                  : 'hover:bg-[#EAF2FF]/75 dark:hover:bg-[#16243F]'
+              }`}
+              aria-label={t('প্রোফাইল খুলুন', 'Open Profile')}
             >
               <Avatar src={currentUser.photoURL} name={currentUser.displayName} size="sm" />
-              <span className="hidden sm:inline text-xs font-semibold text-slate-800 max-w-[140px] truncate">
+              <span className="hidden sm:inline text-xs font-semibold text-[#101D35] dark:text-[#EAF2FF] max-w-[120px] truncate">
                 {currentUser.displayName}
               </span>
             </button>
@@ -490,13 +941,178 @@ function BrothersApp() {
         </div>
       </header>
 
+      {/* Global Search Sheet */}
+      {searchOpen && (
+        <div
+          onClick={() => setSearchOpen(false)}
+          className="fixed inset-0 z-50 bg-[#081020]/70 backdrop-blur-xs flex items-start justify-center p-0 sm:p-4 sm:pt-14"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-lg max-h-[100dvh] sm:max-h-[82dvh] brothers-surface sm:rounded-3xl shadow-2xl flex flex-col overflow-hidden pt-safe"
+          >
+            <div className="px-3 py-2.5 border-b border-[#101D35]/10 dark:border-white/10 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSearchOpen(false)}
+                aria-label={t('সার্চ বন্ধ করুন', 'Close search')}
+                className="min-w-[40px] min-h-[40px] rounded-full text-[#101D35]/65 dark:text-[#EAF2FF]/70 hover:bg-[#EAF2FF] dark:hover:bg-[#16243F] flex items-center justify-center shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-4 h-4 text-[#101D35]/45 dark:text-[#EAF2FF]/45 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  autoFocus
+                  value={globalSearchQuery}
+                  onChange={(e) => setGlobalSearchQuery(e.target.value)}
+                  placeholder={t(
+                    'মানুষ, পোস্ট বা #হ্যাশট্যাগ খুঁজুন...',
+                    'Search people, posts, or #hashtags...'
+                  )}
+                  className="w-full min-h-[42px] pl-9 pr-9 rounded-full bg-[#F4F8FF] dark:bg-[#16243F] text-sm text-[#101D35] dark:text-white placeholder:text-[#101D35]/45 dark:placeholder:text-[#EAF2FF]/45 focus:outline-none focus:ring-2 focus:ring-[#397BDB]/35"
+                />
+                {globalSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setGlobalSearchQuery('')}
+                    aria-label={t('মুছুন', 'Clear')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-[#101D35]/45 dark:text-[#EAF2FF]/50 hover:text-[#397BDB]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              {globalSearchQuery.trim() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFeedSearchQuery(globalSearchQuery.trim());
+                    setViewedUserId(null);
+                    setActiveTab('home');
+                    setSearchOpen(false);
+                  }}
+                  className="px-3 min-h-[38px] rounded-xl bg-[#397BDB] hover:bg-[#2F6AC2] text-white text-xs font-semibold shrink-0"
+                >
+                  {t('ফিডে খুঁজুন', 'Search')}
+                </button>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+              {/* People Results */}
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#101D35]/45 dark:text-[#EAF2FF]/45 px-1">
+                  {t('সদস্যবৃন্দ', 'People')}
+                </p>
+                {globalSearchResults.people.length === 0 ? (
+                  <p className="text-xs text-[#101D35]/55 dark:text-[#EAF2FF]/55 px-1 py-1.5">
+                    {t('কোনো সদস্য পাওয়া যায়নি', 'No matching people')}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-[#101D35]/8 dark:divide-white/8">
+                    {globalSearchResults.people.map((person) => (
+                      <button
+                        key={person.uid}
+                        type="button"
+                        onClick={() => {
+                          setSearchOpen(false);
+                          handleOpenUserProfile(person.uid);
+                        }}
+                        className="w-full py-2.5 px-2 flex items-center gap-3 text-left hover:bg-[#EAF2FF]/55 dark:hover:bg-[#16243F] rounded-xl transition-colors"
+                      >
+                        <Avatar src={person.photoURL} name={person.displayName} size="md" />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-bold text-[#101D35] dark:text-white truncate">
+                            {person.displayName}
+                          </p>
+                          <p className="text-xs text-[#101D35]/60 dark:text-[#EAF2FF]/60 truncate">
+                            {person.bio || t('BROTHERS সদস্য', 'BROTHERS member')}
+                          </p>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Trending / Matching Hashtags */}
+              {globalSearchResults.hashtags.length > 0 && (
+                <div className="space-y-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-[#101D35]/45 dark:text-[#EAF2FF]/45 px-1">
+                    {t('হ্যাশট্যাগ ও রিলস', 'Hashtags & Reels')}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {globalSearchResults.hashtags.map(({ tag, count }) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => {
+                          setSearchOpen(false);
+                          handleHashtagClick(tag);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 min-h-[36px] rounded-xl bg-[#EAF2FF] dark:bg-[#16243F] text-[#397BDB] dark:text-[#8AB9FF] text-xs font-semibold hover:bg-[#DCE9FF] transition-colors"
+                      >
+                        <Hash className="w-3.5 h-3.5" />
+                        <span>{tag}</span>
+                        <span className="text-[10px] opacity-75 tabular-nums">({num(count)})</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Matching Posts */}
+              {globalSearchQuery.trim() && (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-[#101D35]/45 dark:text-[#EAF2FF]/45 px-1">
+                    {t('সম্পর্কিত পোস্ট', 'Matching Posts')}
+                  </p>
+                  {globalSearchResults.matchedPosts.length === 0 ? (
+                    <p className="text-xs text-[#101D35]/55 dark:text-[#EAF2FF]/55 px-1 py-1.5">
+                      {t('কোনো পোস্ট পাওয়া যায়নি', 'No matching posts')}
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {globalSearchResults.matchedPosts.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            setFeedSearchQuery(globalSearchQuery.trim());
+                            setViewedUserId(null);
+                            setActiveTab('home');
+                            setSearchOpen(false);
+                          }}
+                          className="w-full p-2.5 rounded-xl border border-[#101D35]/10 dark:border-white/10 hover:bg-[#EAF2FF]/55 dark:hover:bg-[#16243F] text-left space-y-1 transition-colors"
+                        >
+                          <p className="text-xs font-bold text-[#101D35] dark:text-white truncate">
+                            {allUsersMap.get(p.authorId)?.displayName || p.authorName}
+                          </p>
+                          <p className="text-xs text-[#101D35]/70 dark:text-[#EAF2FF]/75 line-clamp-2 break-words">
+                            {p.text || t('ছবি বা ভিডিও পোস্ট', 'Photo or video post')}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Foreground Message Push Banner */}
       {foregroundBanner && (
-        <div className="fixed top-14 left-3 right-3 sm:left-auto sm:right-4 sm:w-96 z-50 bg-white border border-blue-200 rounded-2xl shadow-lg p-3 flex items-center gap-3">
+        <div className="fixed top-16 left-3 right-3 sm:left-auto sm:right-4 sm:w-96 z-50 brothers-surface rounded-2xl shadow-xl p-3 flex items-center gap-3">
           <button
             type="button"
             onClick={() => {
-              const targetId = foregroundBanner.senderId;
+              const targetId = foregroundBanner.conversationId?.startsWith('grp_')
+                ? foregroundBanner.conversationId
+                : foregroundBanner.senderId;
               setForegroundBanner(null);
               if (targetId) {
                 handleStartChat(targetId);
@@ -510,18 +1126,24 @@ function BrothersApp() {
               size="md"
             />
             <div className="min-w-0 flex-1">
-              <p className="text-xs font-bold text-blue-600">BROTHERS · নতুন মেসেজ</p>
-              <p className="text-sm font-semibold text-slate-900 truncate">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#397BDB] dark:text-[#8AB9FF]">
+                {foregroundBanner.groupName
+                  ? `${foregroundBanner.groupName} · BROTHERS`
+                  : t('BROTHERS · নতুন মেসেজ', 'BROTHERS · New Message')}
+              </p>
+              <p className="text-sm font-bold text-[#101D35] dark:text-white truncate">
                 {foregroundBanner.senderName}
               </p>
-              <p className="text-xs text-slate-600 truncate">{foregroundBanner.preview}</p>
+              <p className="text-xs text-[#101D35]/70 dark:text-[#EAF2FF]/75 truncate">
+                {`${foregroundBanner.senderName} sent you a message: ${foregroundBanner.preview}`}
+              </p>
             </div>
           </button>
           <button
             type="button"
             onClick={() => setForegroundBanner(null)}
-            aria-label="বন্ধ করুন"
-            className="min-w-[36px] min-h-[36px] rounded-xl hover:bg-slate-100 text-slate-400 flex items-center justify-center shrink-0"
+            aria-label={t('বন্ধ করুন', 'Dismiss')}
+            className="min-w-[36px] min-h-[36px] rounded-xl hover:bg-[#EAF2FF] dark:hover:bg-[#16243F] text-[#101D35]/50 dark:text-[#EAF2FF]/60 flex items-center justify-center shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -529,12 +1151,18 @@ function BrothersApp() {
       )}
 
       {/* Main Responsive Workspace */}
-      <main className="max-w-6xl mx-auto px-3 sm:px-4 pt-4 pb-20 lg:pb-10">
+      <main
+        className={`max-w-6xl mx-auto px-0 sm:px-4 overflow-x-clip ${
+          isMobileActiveChat
+            ? 'pt-0 sm:pt-4 pb-[calc(14px+env(safe-area-inset-bottom,0px))] lg:pb-10'
+            : 'pt-2 sm:pt-4 pb-[calc(92px+env(safe-area-inset-bottom,0px))] lg:pb-10'
+        }`}
+      >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Desktop Left Navigation Rail */}
-          <aside className="hidden lg:block lg:col-span-3 sticky top-16 space-y-3">
-            <nav className="bg-white border border-slate-200/80 rounded-2xl p-2 shadow-xs space-y-1">
-              {navItems.map((item) => {
+          <aside className="hidden lg:block lg:col-span-3 sticky top-18 space-y-3">
+            <nav className="brothers-surface rounded-2xl p-2 space-y-1">
+              {desktopNavItems.map((item) => {
                 const Icon = item.icon;
                 const isActive = !viewedUserProfile && activeTab === item.id;
                 return (
@@ -542,10 +1170,10 @@ function BrothersApp() {
                     key={item.id}
                     type="button"
                     onClick={() => handleTabSelect(item.id)}
-                    className={`w-full min-h-[46px] px-3.5 rounded-xl flex items-center justify-between text-sm font-semibold transition-colors ${
+                    className={`w-full min-h-[46px] px-3.5 rounded-xl flex items-center justify-between text-sm font-semibold transition-all ${
                       isActive
-                        ? 'bg-blue-600 text-white'
-                        : 'text-slate-700 hover:bg-blue-50 hover:text-blue-700'
+                        ? 'bg-gradient-to-r from-[#101D35] to-[#397BDB] text-white shadow-sm'
+                        : 'text-[#101D35]/80 dark:text-[#EAF2FF]/85 hover:bg-[#EAF2FF] dark:hover:bg-[#16243F] hover:text-[#397BDB]'
                     }`}
                   >
                     <span className="flex items-center gap-3">
@@ -557,10 +1185,10 @@ function BrothersApp() {
                         className={`text-xs font-bold tabular-nums px-2 py-0.5 rounded-md ${
                           isActive
                             ? 'bg-white/20 text-white'
-                            : 'bg-blue-100 text-blue-700'
+                            : 'bg-[#EAF2FF] dark:bg-[#16243F] text-[#397BDB] dark:text-[#8AB9FF]'
                         }`}
                       >
-                        {toBanglaNumber(item.badgeCount)}
+                        {num(item.badgeCount)}
                       </span>
                     )}
                   </button>
@@ -568,18 +1196,76 @@ function BrothersApp() {
               })}
             </nav>
 
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => handleTabSelect('admin')}
+                className={`w-full min-h-[44px] px-4 rounded-2xl text-xs font-semibold flex items-center gap-2.5 transition-all ${
+                  !viewedUserProfile && activeTab === 'admin'
+                    ? 'bg-gradient-to-r from-[#101D35] to-[#397BDB] text-white shadow-sm'
+                    : 'brothers-surface hover:bg-[#EAF2FF]/60 dark:hover:bg-[#16243F] hover:text-[#397BDB] text-[#101D35]/85 dark:text-[#EAF2FF]/85'
+                }`}
+              >
+                <ShieldCheck className="w-4 h-4" />
+                {t('অ্যাডমিন মডারেশন', 'Admin Moderation')}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => handleTabSelect('settings')}
+              className={`w-full min-h-[44px] px-4 rounded-2xl text-xs font-semibold flex items-center gap-2.5 transition-all ${
+                !viewedUserProfile && activeTab === 'settings'
+                  ? 'bg-gradient-to-r from-[#101D35] to-[#397BDB] text-white shadow-sm'
+                  : 'brothers-surface hover:bg-[#EAF2FF]/60 dark:hover:bg-[#16243F] hover:text-[#397BDB] text-[#101D35]/85 dark:text-[#EAF2FF]/85'
+              }`}
+            >
+              <Settings className="w-4 h-4" />
+              {t('সেটিংস ও প্রাইভেসি', 'Settings & Privacy')}
+            </button>
+
             <button
               type="button"
               onClick={handleSignOut}
-              className="w-full min-h-[44px] px-4 rounded-2xl bg-white border border-slate-200/80 hover:bg-slate-50 text-slate-600 text-xs font-semibold flex items-center gap-2.5 transition-colors"
+              className="w-full min-h-[44px] px-4 rounded-2xl brothers-surface hover:bg-red-50 dark:hover:bg-red-950/35 hover:text-red-600 text-[#101D35]/75 dark:text-[#EAF2FF]/75 text-xs font-semibold flex items-center gap-2.5 transition-colors"
             >
               <LogOut className="w-4 h-4" />
-              অ্যাকাউন্ট থেকে লগআউট
+              {t('অ্যাকাউন্ট থেকে লগআউট', 'Log Out')}
             </button>
           </aside>
 
           {/* Center Feed / Active View */}
-          <section className="lg:col-span-6 space-y-4 min-w-0">
+          <section className="lg:col-span-6 space-y-2.5 sm:space-y-4 min-w-0">
+            {syncWarning && (
+              <div className="mx-3 sm:mx-0 px-3.5 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-xs flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span className="truncate">{syncWarning}</span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSyncWarning('');
+                      setSubscriptionsRetryKey((k) => k + 1);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    {t('রিফ্রেশ', 'Retry')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSyncWarning('')}
+                    aria-label={t('বন্ধ করুন', 'Dismiss')}
+                    className="p-1 rounded-lg hover:bg-amber-100 dark:hover:bg-amber-900/50"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {viewedUserProfile ? (
               <ProfileView
                 profileUser={viewedUserProfile}
@@ -587,79 +1273,239 @@ function BrothersApp() {
                 allUsersMap={allUsersMap}
                 posts={posts}
                 friendships={friendships}
+                follows={follows}
+                savedPostIds={savedPostIds}
+                isAdmin={isAdmin}
                 isOwnProfile={false}
                 onBack={() => setViewedUserId(null)}
                 onSelectUser={handleOpenUserProfile}
                 onStartChat={handleStartChat}
+                onToggleSave={handleToggleSavePost}
+                onHashtagClick={handleHashtagClick}
+                onPostDeleted={handlePostDeleted}
               />
             ) : activeTab === 'home' ? (
               <>
-                <CreatePostCard
-                  currentUser={currentUser}
-                  onProfileClick={() => handleTabSelect('profile')}
-                />
+                {/* Personalized Welcome Banner */}
+                <div className="brothers-surface rounded-none sm:rounded-2xl border-x-0 sm:border-x px-4 py-3.5 bg-gradient-to-r from-[#EAF2FF]/90 via-white to-[#EAF2FF]/65 dark:from-[#101D35] dark:via-[#0F1A2E] dark:to-[#16243F]">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#397BDB] dark:text-[#8AB9FF]">
+                        {greetingPrefix}
+                      </p>
+                      <h1 className="text-base sm:text-lg font-extrabold tracking-tight text-[#101D35] dark:text-white truncate">
+                        {t(`স্বাগতম, ${firstName}`, `Welcome back, ${firstName}`)}
+                      </h1>
+                    </div>
 
-                {/* Interactive Feed Filter Tabs */}
-                <div className="flex items-center justify-between gap-3 px-1">
-                  <h2 className="text-base font-bold text-slate-900">নিউজ ফিড</h2>
-                  <div className="flex items-center gap-1 p-1 bg-white border border-slate-200/80 rounded-xl">
-                    <button
-                      type="button"
-                      onClick={() => setFeedFilter('all')}
-                      className={`px-3 min-h-[34px] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                        feedFilter === 'all'
-                          ? 'bg-blue-600 text-white'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      সকল পোস্ট
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setFeedFilter('friends')}
-                      className={`px-3 min-h-[34px] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
-                        feedFilter === 'friends'
-                          ? 'bg-blue-600 text-white'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      শুধু বন্ধু
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleTabSelect('reels')}
+                        className="inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-xl bg-[#397BDB] hover:bg-[#2F6AC2] text-white text-xs font-semibold shadow-xs transition-colors"
+                      >
+                        <Clapperboard className="w-3.5 h-3.5" />
+                        <span>{t('রিলস', 'Reels')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleTabSelect('chat')}
+                        className="inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-xl bg-white dark:bg-[#16243F] border border-[#101D35]/10 dark:border-white/12 text-[#101D35] dark:text-[#EAF2FF] hover:border-[#397BDB] text-xs font-semibold transition-colors"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5 text-[#397BDB]" />
+                        <span className="hidden xs:inline sm:inline">{t('চ্যাট', 'Chat')}</span>
+                        {unreadMessagesCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded-md bg-[#EAF2FF] dark:bg-[#397BDB]/25 text-[#397BDB] dark:text-[#8AB9FF] text-[10px] font-bold tabular-nums">
+                            {num(unreadMessagesCount)}
+                          </span>
+                        )}
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                {visiblePosts.length === 0 ? (
-                  <div className="bg-white border border-slate-200/80 rounded-2xl p-10 text-center shadow-xs">
-                    <p className="text-sm font-bold text-slate-800">
-                      {feedFilter === 'friends'
-                        ? 'বন্ধুদের কোনো পোস্ট এখনও দেখা যাচ্ছে না'
-                        : 'নিউজ ফিড এখনও খালি'}
+                {/* Stories Bar */}
+                <StoriesBar
+                  currentUser={currentUser}
+                  posts={posts}
+                  allUsersMap={allUsersMap}
+                  friendIds={acceptedFriendIds}
+                  followingIds={followingIds}
+                  onAddStoryClick={handleAddStoryClick}
+                  onAuthorClick={handleOpenUserProfile}
+                />
+
+                {/* Post Composer */}
+                <CreatePostCard
+                  currentUser={currentUser}
+                  onProfileClick={() => handleTabSelect('profile')}
+                  composerRef={composerRef}
+                />
+
+                {/* Active Feed Search Filter Notice */}
+                {feedSearchQuery.trim() && (
+                  <div className="mx-3 sm:mx-0 px-3.5 py-2.5 rounded-xl bg-[#EAF2FF] dark:bg-[#16243F] border border-[#397BDB]/25 flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#101D35] dark:text-[#EAF2FF] truncate">
+                      {t('ফলাফল:', 'Showing results for:')}{' '}
+                      <strong className="font-bold">"{feedSearchQuery}"</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setFeedSearchQuery('')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-[#0F1A2E] text-xs font-semibold text-[#101D35] dark:text-[#EAF2FF] shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      {t('সব দেখুন', 'Clear')}
+                    </button>
+                  </div>
+                )}
+
+                {/* Feed Filter Strip */}
+                <div className="flex items-center justify-between gap-2 px-3 sm:px-0.5">
+                  <h2 className="text-sm sm:text-base font-extrabold tracking-tight text-[#101D35] dark:text-white shrink-0">
+                    {t('ফিড', 'Feed')}
+                  </h2>
+                  <div className="flex items-center gap-1 p-1 brothers-surface rounded-xl overflow-x-auto no-scrollbar max-w-full">
+                    {feedFilterTabs.map((tab) => {
+                      const TabIcon = tab.icon;
+                      const active = feedFilter === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setFeedFilter(tab.id)}
+                          className={`inline-flex items-center gap-1 px-2.5 sm:px-3 min-h-[34px] text-xs font-semibold rounded-lg transition-all whitespace-nowrap shrink-0 active:scale-[0.98] ${
+                            active
+                              ? 'bg-[#397BDB] text-white shadow-xs'
+                              : 'text-[#101D35]/70 dark:text-[#EAF2FF]/75 hover:bg-[#EAF2FF]/70 dark:hover:bg-[#16243F]'
+                          }`}
+                        >
+                          {TabIcon && <TabIcon className="w-3.5 h-3.5" />}
+                          <span>{tab.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {feedLoading && visiblePosts.length === 0 ? (
+                  <div className="space-y-3">
+                    {[0, 1].map((idx) => (
+                      <div
+                        key={idx}
+                        className="brothers-surface rounded-none sm:rounded-2xl border-x-0 sm:border-x p-4 space-y-3 animate-pulse"
+                      >
+                        <div className="flex items-center gap-3">
+                          <div className="w-10 h-10 rounded-full bg-[#EAF2FF] dark:bg-[#16243F]" />
+                          <div className="space-y-2 flex-1">
+                            <div className="h-3.5 w-32 rounded bg-[#EAF2FF] dark:bg-[#16243F]" />
+                            <div className="h-2.5 w-20 rounded bg-[#EAF2FF]/60 dark:bg-[#16243F]/70" />
+                          </div>
+                        </div>
+                        <div className="h-3.5 w-5/6 rounded bg-[#EAF2FF] dark:bg-[#16243F]" />
+                        <div className="h-44 w-full rounded-xl bg-[#EAF2FF]/60 dark:bg-[#16243F]/70" />
+                      </div>
+                    ))}
+                  </div>
+                ) : feedError && visiblePosts.length === 0 ? (
+                  <div className="brothers-surface rounded-none sm:rounded-2xl border-x-0 sm:border-x p-8 text-center space-y-3">
+                    <AlertCircle className="w-9 h-9 text-red-500 mx-auto" />
+                    <p className="text-sm font-bold text-[#101D35] dark:text-white">
+                      {t('ফিড লোড করা যায়নি', 'Could not load feed')}
                     </p>
-                    <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
-                      {feedFilter === 'friends'
-                        ? 'নতুন বন্ধু যোগ করুন অথবা ওপরের বক্সে আপনার প্রথম পোস্ট লিখুন।'
-                        : 'ওপরের বক্সে লেখা, ছবি বা ভিডিও দিয়ে প্রথম পোস্টটি শেয়ার করুন!'}
+                    <p className="text-xs text-[#101D35]/65 dark:text-[#EAF2FF]/65 max-w-sm mx-auto">
+                      {feedError}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setSubscriptionsRetryKey((k) => k + 1)}
+                      className="inline-flex items-center gap-1.5 px-4 min-h-[40px] rounded-xl bg-[#397BDB] hover:bg-[#2F6AC2] text-white text-xs font-semibold"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      {t('আবার চেষ্টা করুন', 'Retry')}
+                    </button>
+                  </div>
+                ) : visiblePosts.length === 0 ? (
+                  <div className="brothers-surface rounded-none sm:rounded-2xl border-x-0 sm:border-x p-8 sm:p-10 text-center rfc-surface-card">
+                    <p className="text-sm font-bold text-[#101D35] dark:text-white">
+                      {feedSearchQuery.trim()
+                        ? t('এই অনুসন্ধানে কোনো পোস্ট মেলেনি', 'No posts match your search')
+                        : feedFilter === 'friends'
+                        ? t('বন্ধুদের কোনো পোস্ট এখনও দেখা যাচ্ছে না', 'No friend posts yet')
+                        : feedFilter === 'following'
+                        ? t('ফলো করা কারও পোস্ট এখনও নেই', 'No posts from people you follow yet')
+                        : feedFilter === 'photos'
+                        ? t('এখনও কোনো ছবি পোস্ট নেই', 'No photo posts yet')
+                        : feedFilter === 'videos'
+                        ? t('এখনও কোনো ভিডিও পোস্ট নেই', 'No video posts yet')
+                        : t('নিউজ ফিড এখনও খালি', 'News feed is empty')}
+                    </p>
+                    <p className="text-xs text-[#101D35]/60 dark:text-[#EAF2FF]/65 mt-1.5 leading-relaxed">
+                      {feedSearchQuery.trim()
+                        ? t('অন্য কীওয়ার্ড লিখে আবার চেষ্টা করুন।', 'Try clearing or changing your search keyword.')
+                        : feedFilter === 'friends'
+                        ? t(
+                            'নতুন বন্ধু যোগ করুন অথবা ওপরের বক্সে আপনার প্রথম পোস্ট লিখুন।',
+                            'Add friends or write your first post above.'
+                          )
+                        : t(
+                            'ওপরের বক্সে লেখা, ছবি বা ভিডিও দিয়ে প্রথম পোস্টটি শেয়ার করুন!',
+                            'Share your first text, photo, or video post above!'
+                          )}
                     </p>
                   </div>
                 ) : (
-                  <div className="space-y-4">
+                  <div className="space-y-2.5 sm:space-y-4">
                     {visiblePosts.map((post) => (
                       <PostCard
                         key={post.id}
                         post={post}
                         currentUser={currentUser}
                         authorProfile={allUsersMap.get(post.authorId)}
+                        isSaved={savedPostIds.has(post.id)}
+                        isAdmin={isAdmin}
+                        onToggleSave={handleToggleSavePost}
                         onAuthorClick={handleOpenUserProfile}
+                        onHashtagClick={handleHashtagClick}
+                        onPostDeleted={handlePostDeleted}
                       />
                     ))}
+
+                    {posts.length >= postLimit && (
+                      <div className="pt-1 pb-2 flex justify-center px-3">
+                        <button
+                          type="button"
+                          onClick={() => setPostLimit((prev) => prev + 20)}
+                          className="w-full sm:w-auto px-5 min-h-[44px] rounded-xl brothers-surface hover:bg-[#EAF2FF] dark:hover:bg-[#16243F] text-xs font-semibold text-[#397BDB] dark:text-[#8AB9FF] transition-all active:scale-[0.98]"
+                        >
+                          {t('আরও পোস্ট দেখুন', 'Load More Posts')}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </>
+            ) : activeTab === 'reels' ? (
+              <ReelsView
+                currentUser={currentUser}
+                posts={posts}
+                videoPosts={videoPosts}
+                usersById={allUsersMap}
+                savedPostIds={savedPostIds}
+                follows={follows}
+                isAdmin={isAdmin}
+                initialSearchQuery={reelsSearchSeed}
+                onClearInitialSearch={() => setReelsSearchSeed('')}
+                onToggleSave={handleToggleSavePost}
+                onAuthorClick={handleOpenUserProfile}
+                onPostDeleted={handlePostDeleted}
+              />
             ) : activeTab === 'friends' ? (
               <FriendsView
                 currentUser={currentUser}
                 allUsers={allUsers}
                 friendships={friendships}
+                follows={follows}
                 onSelectUser={handleOpenUserProfile}
                 onStartChat={handleStartChat}
               />
@@ -681,6 +1527,29 @@ function BrothersApp() {
                 notifications={notifications}
                 onNavigateFromNotification={handleNavigateFromNotification}
               />
+            ) : activeTab === 'settings' ? (
+              <SettingsView
+                currentUser={currentUser}
+                allUsersMap={allUsersMap}
+                conversations={conversations}
+                isAdmin={isAdmin}
+                onBack={() => handleTabSelect('profile')}
+                onOpenProfile={() => handleTabSelect('profile')}
+                onOpenFriends={() => handleTabSelect('friends')}
+                onOpenAdmin={() => handleTabSelect('admin')}
+                onSignOut={handleSignOut}
+              />
+            ) : activeTab === 'admin' ? (
+              <AdminModerationView
+                currentUser={currentUser}
+                isAdmin={isAdmin}
+                posts={posts}
+                allUsers={allUsers}
+                allUsersMap={allUsersMap}
+                onBack={() => handleTabSelect('settings')}
+                onSelectUser={handleOpenUserProfile}
+                onPostDeleted={handlePostDeleted}
+              />
             ) : (
               <ProfileView
                 profileUser={currentUser}
@@ -688,29 +1557,39 @@ function BrothersApp() {
                 allUsersMap={allUsersMap}
                 posts={posts}
                 friendships={friendships}
+                follows={follows}
+                savedPostIds={savedPostIds}
+                isAdmin={isAdmin}
                 isOwnProfile={true}
                 onSelectUser={handleOpenUserProfile}
+                onStartChat={handleStartChat}
+                onOpenSettings={() => handleTabSelect('settings')}
+                onToggleSave={handleToggleSavePost}
+                onHashtagClick={handleHashtagClick}
+                onPostDeleted={handlePostDeleted}
               />
             )}
           </section>
 
           {/* Desktop Right Community & Friend Suggestions Rail */}
-          <aside className="hidden lg:block lg:col-span-3 sticky top-16 space-y-4">
-            <div className="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-xs">
+          <aside className="hidden lg:block lg:col-span-3 sticky top-18 space-y-4">
+            <div className="brothers-surface rounded-2xl p-4">
               <div className="flex items-center justify-between mb-3">
-                <h3 className="text-sm font-bold text-slate-900">নতুন বন্ধু যোগ করুন</h3>
+                <h3 className="text-sm font-bold text-[#101D35] dark:text-white">
+                  {t('নতুন বন্ধু যোগ করুন', 'People You May Know')}
+                </h3>
                 <button
                   type="button"
                   onClick={() => handleTabSelect('friends')}
-                  className="text-xs font-semibold text-blue-600 hover:underline"
+                  className="text-xs font-semibold text-[#397BDB] dark:text-[#8AB9FF] hover:underline"
                 >
-                  সব দেখুন
+                  {t('সব দেখুন', 'See All')}
                 </button>
               </div>
 
               {suggestedPeople.length === 0 ? (
-                <p className="text-xs text-slate-500 py-2">
-                  নতুন সদস্য যুক্ত হলে এখানে দেখতে পাবেন।
+                <p className="text-xs text-[#101D35]/60 dark:text-[#EAF2FF]/60 py-2">
+                  {t('নতুন সদস্য যুক্ত হলে এখানে দেখতে পাবেন।', 'New members will appear here.')}
                 </p>
               ) : (
                 <div className="space-y-3">
@@ -723,11 +1602,11 @@ function BrothersApp() {
                       >
                         <Avatar src={person.photoURL} name={person.displayName} size="sm" />
                         <div className="min-w-0">
-                          <p className="text-xs font-bold text-slate-900 truncate">
+                          <p className="text-xs font-bold text-[#101D35] dark:text-white truncate">
                             {person.displayName}
                           </p>
-                          <p className="text-[11px] text-slate-500 truncate">
-                            {person.bio || 'brothers সদস্য'}
+                          <p className="text-[11px] text-[#101D35]/60 dark:text-[#EAF2FF]/60 truncate">
+                            {person.bio || t('BROTHERS সদস্য', 'BROTHERS member')}
                           </p>
                         </div>
                       </button>
@@ -735,8 +1614,8 @@ function BrothersApp() {
                         type="button"
                         disabled={quickAddBusyId === person.uid}
                         onClick={() => handleQuickAddFriend(person)}
-                        aria-label={`${person.displayName}-কে বন্ধু যোগ করুন`}
-                        className="min-w-[36px] min-h-[36px] rounded-xl bg-blue-50 hover:bg-blue-600 text-blue-600 hover:text-white flex items-center justify-center transition-colors shrink-0"
+                        aria-label={t(`${person.displayName}-কে বন্ধু যোগ করুন`, `Add ${person.displayName}`)}
+                        className="min-w-[36px] min-h-[36px] rounded-xl bg-[#EAF2FF] dark:bg-[#16243F] hover:bg-[#397BDB] text-[#397BDB] dark:text-[#8AB9FF] hover:text-white flex items-center justify-center transition-colors shrink-0"
                       >
                         <UserPlus className="w-4 h-4" />
                       </button>
@@ -749,52 +1628,92 @@ function BrothersApp() {
         </div>
       </main>
 
-      {/* Mobile Fixed Bottom Navigation Bar */}
-      <nav
-        aria-label="মূল নেভিগেশন"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200/90 pb-safe"
-      >
-        <div className="grid grid-cols-5 h-14 max-w-lg mx-auto">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const isActive = !viewedUserProfile && activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleTabSelect(item.id)}
-                className={`relative flex flex-col items-center justify-center min-h-[44px] transition-colors ${
-                  isActive ? 'text-blue-600' : 'text-slate-500 hover:text-slate-800'
-                }`}
-              >
-                <div className="relative">
-                  <Icon className="w-[20px] h-[20px]" />
-                  {item.badgeCount > 0 && (
-                    <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
-                      {toBanglaNumber(item.badgeCount)}
-                    </span>
-                  )}
-                </div>
-                <span
-                  className={`text-[10px] mt-0.5 whitespace-nowrap ${
-                    isActive ? 'font-bold text-blue-600' : 'font-medium text-slate-600'
+      {/* Mobile Floating 5-Tab Bottom Navigation Dock */}
+      {!isMobileActiveChat && (
+        <nav
+          aria-label={t('মূল নেভিগেশন', 'Main navigation')}
+          className="lg:hidden fixed bottom-2.5 inset-x-3 z-40 pb-safe pointer-events-none"
+        >
+          <div className="pointer-events-auto max-w-md mx-auto brothers-floating-dock rounded-2xl px-1.5 py-1 grid grid-cols-5 items-center">
+            {mobileNavItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = !viewedUserProfile && activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleTabSelect(item.id)}
+                  className={`relative flex flex-col items-center justify-center min-h-[48px] min-w-0 px-1 rounded-xl transition-colors ${
+                    isActive
+                      ? 'text-[#397BDB] dark:text-[#8AB9FF]'
+                      : 'text-[#101D35]/60 dark:text-[#EAF2FF]/60 hover:text-[#101D35] dark:hover:text-white'
                   }`}
                 >
-                  {item.label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+                  {isActive && (
+                    <motion.span
+                      layoutId="brothers-mobile-dock-pill"
+                      transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                      aria-hidden="true"
+                      className="absolute inset-0 rounded-xl bg-[#EAF2FF] dark:bg-[#16243F] border border-[#397BDB]/25"
+                    />
+                  )}
+                  <div className="relative z-10">
+                    <Icon className="w-[20px] h-[20px]" />
+                    {item.badgeCount > 0 && (
+                      <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums ring-2 ring-white dark:ring-[#0F1A2E]">
+                        {num(item.badgeCount)}
+                      </span>
+                    )}
+                  </div>
+                  <span
+                    className={`relative z-10 text-[10px] leading-tight mt-0.5 truncate max-w-full ${
+                      isActive
+                        ? 'font-bold text-[#101D35] dark:text-white'
+                        : 'font-medium text-[#101D35]/65 dark:text-[#EAF2FF]/65'
+                    }`}
+                  >
+                    {item.label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
     </div>
   );
 }
 
+let startupSplashShown = false;
+
 export default function App() {
+  const [showSplash, setShowSplash] = useState(
+    () =>
+      !startupSplashShown &&
+      !(typeof window !== 'undefined' && Boolean(window.__brothersStartupDone))
+  );
+  const [authReadyForSplash, setAuthReadyForSplash] = useState(false);
+
+  const handleAuthReady = React.useCallback(() => {
+    setAuthReadyForSplash(true);
+  }, []);
+
+  const handleSplashComplete = React.useCallback(() => {
+    startupSplashShown = true;
+    if (typeof window !== 'undefined') {
+      window.__brothersStartupDone = true;
+    }
+    setShowSplash(false);
+  }, []);
+
   return (
     <ErrorBoundary>
-      <BrothersApp />
+      <AppPreferencesProvider>
+        <BrothersApp splashActive={showSplash} onAuthReady={handleAuthReady} />
+        {showSplash && (
+          <SplashScreen authReady={authReadyForSplash} onComplete={handleSplashComplete} />
+        )}
+      </AppPreferencesProvider>
     </ErrorBoundary>
   );
 }

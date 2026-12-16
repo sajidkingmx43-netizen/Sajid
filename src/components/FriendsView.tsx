@@ -1,19 +1,32 @@
 import React, { useMemo, useState } from 'react';
-import { Check, MessageCircle, Search, UserMinus, UserPlus, Users, X } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  MessageCircle,
+  Search,
+  UserCheck,
+  UserMinus,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
 import {
   acceptFriendRequest,
   getPairId,
   removeFriendship,
   sendFriendRequest,
+  toggleFollowCreator,
 } from '../services/brothersApi';
-import type { Friendship, UserPublic } from '../types';
-import { isUserOnline, toBanglaNumber } from '../utils/image';
+import type { FollowEdge, Friendship, UserPublic } from '../types';
+import { useAppPreferences } from '../utils/i18n';
+import { isUserOnline } from '../utils/image';
 import { Avatar } from './Avatar';
 
 interface FriendsViewProps {
   currentUser: UserPublic;
   allUsers: UserPublic[];
   friendships: Friendship[];
+  follows?: FollowEdge[];
   onSelectUser: (userId: string) => void;
   onStartChat: (friendId: string) => void;
 }
@@ -22,12 +35,15 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
   currentUser,
   allUsers,
   friendships,
+  follows = [],
   onSelectUser,
   onStartChat,
 }) => {
+  const { t, num } = useAppPreferences();
   const [activeSubTab, setActiveSubTab] = useState<'discover' | 'requests' | 'friends'>('discover');
   const [searchQuery, setSearchQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState('');
 
   const userMap = useMemo(() => {
     const map = new Map<string, UserPublic>();
@@ -44,6 +60,14 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
     }
     return map;
   }, [friendships]);
+
+  const followingSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const f of follows) {
+      if (f.followerId === currentUser.uid) s.add(f.followingId);
+    }
+    return s;
+  }, [follows, currentUser.uid]);
 
   const incomingRequests = useMemo(
     () =>
@@ -77,8 +101,15 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
 
   const handleSend = async (target: UserPublic) => {
     setBusyId(target.uid);
+    setErrorMsg('');
     try {
       await sendFriendRequest(currentUser, target);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : t('বন্ধুত্বের অনুরোধ পাঠানো যায়নি।', 'Could not send friend request.')
+      );
     } finally {
       setBusyId(null);
     }
@@ -86,8 +117,15 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
 
   const handleAccept = async (f: Friendship) => {
     setBusyId(f.id);
+    setErrorMsg('');
     try {
       await acceptFriendRequest(f, currentUser);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : t('অনুরোধ গ্রহণ করা যায়নি।', 'Could not accept friend request.')
+      );
     } finally {
       setBusyId(null);
     }
@@ -95,57 +133,81 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
 
   const handleRemove = async (pairId: string) => {
     setBusyId(pairId);
+    setErrorMsg('');
     try {
       await removeFriendship(pairId);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : t('বন্ধুত্ব আপডেট করা যায়নি।', 'Could not update friendship.')
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleFollow = async (target: UserPublic, isFollowing: boolean) => {
+    setBusyId(`follow_${target.uid}`);
+    setErrorMsg('');
+    try {
+      await toggleFollowCreator(currentUser, target, isFollowing);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : t('ফলো অবস্থা পরিবর্তন করা যায়নি।', 'Could not update follow status.')
+      );
     } finally {
       setBusyId(null);
     }
   };
 
   return (
-    <div className="space-y-4">
-      <div className="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-xs space-y-3.5">
+    <div className="space-y-2.5 sm:space-y-4">
+      <div className="brothers-surface border-x-0 sm:border-x rounded-none sm:rounded-3xl p-3.5 sm:p-4 space-y-3.5">
         <div className="flex items-center justify-between gap-3">
-          <h1 className="text-lg font-bold text-slate-900">বন্ধু ও কমিউনিটি</h1>
-          <span className="text-xs font-medium text-slate-500 tabular-nums">
-            {toBanglaNumber(acceptedFriends.length)} জন বন্ধু
+          <h1 className="text-lg font-extrabold text-[#101D35] dark:text-slate-100">
+            {t('বন্ধু ও কমিউনিটি', 'Friends & Community')}
+          </h1>
+          <span className="px-2.5 py-1 rounded-xl bg-[#EAF2FF] dark:bg-[#16243F] text-xs font-semibold text-[#101D35] dark:text-[#8AB9FF] tabular-nums">
+            {num(acceptedFriends.length)} {t('জন বন্ধু', 'Friends')}
           </span>
         </div>
 
-        {/* Segmented Sub-tabs */}
-        <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl">
+        <div className="grid grid-cols-3 gap-1.5 p-1 bg-[#EAF2FF]/75 dark:bg-[#081020] rounded-2xl border border-[#D5E3F9]/70 dark:border-[#1E3156]">
           <button
             type="button"
             onClick={() => setActiveSubTab('discover')}
-            className={`min-h-[40px] px-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+            className={`min-h-[44px] px-2 text-xs font-semibold rounded-xl transition-all whitespace-nowrap ${
               activeSubTab === 'discover'
-                ? 'bg-white text-blue-600 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-gradient-to-r from-[#101D35] to-[#397BDB] text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-300 hover:text-[#101D35] dark:hover:text-white'
             }`}
           >
-            বন্ধু খুঁজুন
+            {t('বন্ধু খুঁজুন', 'Discover')}
           </button>
           <button
             type="button"
             onClick={() => setActiveSubTab('requests')}
-            className={`min-h-[40px] px-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap tabular-nums ${
+            className={`min-h-[44px] px-2 text-xs font-semibold rounded-xl transition-all whitespace-nowrap tabular-nums ${
               activeSubTab === 'requests'
-                ? 'bg-white text-blue-600 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-gradient-to-r from-[#101D35] to-[#397BDB] text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-300 hover:text-[#101D35] dark:hover:text-white'
             }`}
           >
-            অনুরোধ ({toBanglaNumber(incomingRequests.length)})
+            {t('অনুরোধ', 'Requests')} ({num(incomingRequests.length)})
           </button>
           <button
             type="button"
             onClick={() => setActiveSubTab('friends')}
-            className={`min-h-[40px] px-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap tabular-nums ${
+            className={`min-h-[44px] px-2 text-xs font-semibold rounded-xl transition-all whitespace-nowrap tabular-nums ${
               activeSubTab === 'friends'
-                ? 'bg-white text-blue-600 shadow-xs'
-                : 'text-slate-600 hover:text-slate-900'
+                ? 'bg-gradient-to-r from-[#101D35] to-[#397BDB] text-white shadow-xs'
+                : 'text-slate-600 dark:text-slate-300 hover:text-[#101D35] dark:hover:text-white'
             }`}
           >
-            আমার বন্ধু ({toBanglaNumber(acceptedFriends.length)})
+            {t('আমার বন্ধু', 'Friends')} ({num(acceptedFriends.length)})
           </button>
         </div>
 
@@ -156,22 +218,44 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="নাম বা পরিচিতি দিয়ে খুঁজুন..."
-              className="w-full min-h-[44px] pl-10 pr-4 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+              placeholder={t('নাম বা পরিচিতি দিয়ে খুঁজুন...', 'Search by name or bio...')}
+              className="w-full min-h-[46px] pl-10 pr-4 bg-[#F7FAFF] dark:bg-[#081020] border border-[#D5E3F9] dark:border-[#1E3156] rounded-xl text-sm text-[#101D35] dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:bg-white dark:focus:bg-[#081020] focus:border-[#397BDB] focus:ring-2 focus:ring-[#397BDB]/20"
             />
+          </div>
+        )}
+
+        {errorMsg && (
+          <div className="p-2.5 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 text-xs flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span className="truncate">{errorMsg}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setErrorMsg('')}
+              aria-label={t('বন্ধ করুন', 'Dismiss')}
+              className="p-1.5 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/50 shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         )}
       </div>
 
       {/* Incoming Requests View */}
       {activeSubTab === 'requests' && (
-        <div className="bg-white border border-slate-200/80 rounded-2xl divide-y divide-slate-100 shadow-xs">
+        <div className="brothers-surface border-x-0 sm:border-x rounded-none sm:rounded-3xl divide-y divide-[#E3ECFA] dark:divide-[#1E3156] overflow-hidden">
           {incomingRequests.length === 0 ? (
             <div className="p-8 text-center">
-              <Users className="w-8 h-8 text-blue-200 mx-auto mb-2" />
-              <p className="text-sm font-semibold text-slate-700">নতুন কোনো অনুরোধ নেই</p>
-              <p className="text-xs text-slate-500 mt-1">
-                কেউ আপনাকে বন্ধুত্বের অনুরোধ পাঠালে এখানে দেখা যাবে।
+              <Users className="w-8 h-8 text-[#397BDB]/40 dark:text-[#8AB9FF]/40 mx-auto mb-2" />
+              <p className="text-sm font-semibold text-[#101D35] dark:text-slate-200">
+                {t('নতুন কোনো অনুরোধ নেই', 'No new requests')}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                {t(
+                  'কেউ আপনাকে বন্ধুত্বের অনুরোধ পাঠালে এখানে দেখা যাবে।',
+                  'Friend requests sent to you will appear here.'
+                )}
               </p>
             </div>
           ) : (
@@ -179,22 +263,19 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               const requester = userMap.get(req.requesterId);
               if (!requester) return null;
               return (
-                <div
-                  key={req.id}
-                  className="p-4 flex items-center justify-between gap-3"
-                >
+                <div key={req.id} className="p-3.5 sm:p-4 flex items-center justify-between gap-2 sm:gap-3 hover:bg-[#EAF2FF]/45 dark:hover:bg-[#16243F] transition-colors">
                   <button
                     type="button"
                     onClick={() => onSelectUser(requester.uid)}
-                    className="flex items-center gap-3 min-w-0 text-left"
+                    className="flex items-center gap-3 min-w-0 flex-1 text-left"
                   >
                     <Avatar src={requester.photoURL} name={requester.displayName} size="lg" />
                     <div className="min-w-0">
-                      <p className="text-sm font-bold text-slate-900 truncate">
+                      <p className="text-sm font-bold text-[#101D35] dark:text-slate-100 truncate">
                         {requester.displayName}
                       </p>
-                      <p className="text-xs text-slate-500 truncate">
-                        {requester.bio || 'brothers সদস্য'}
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {requester.bio || t('BROTHERS সদস্য', 'BROTHERS member')}
                       </p>
                     </div>
                   </button>
@@ -204,17 +285,17 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                       type="button"
                       disabled={busyId === req.id}
                       onClick={() => handleAccept(req)}
-                      className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors"
+                      className="inline-flex items-center gap-1.5 px-3.5 min-h-[44px] rounded-xl bg-gradient-to-r from-[#101D35] to-[#397BDB] hover:from-[#16243F] hover:to-[#4B8CE6] text-white text-xs font-semibold transition-all shadow-xs"
                     >
                       <Check className="w-4 h-4" />
-                      গ্রহণ
+                      {t('গ্রহণ', 'Accept')}
                     </button>
                     <button
                       type="button"
                       disabled={busyId === req.id}
                       onClick={() => handleRemove(req.id)}
-                      aria-label="অনুরোধ বাতিল করুন"
-                      className="min-w-[40px] min-h-[40px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center transition-colors"
+                      aria-label={t('অনুরোধ বাতিল করুন', 'Decline request')}
+                      className="min-w-[44px] min-h-[44px] rounded-xl bg-[#EAF2FF] dark:bg-[#16243F] hover:bg-[#DBE9FE] dark:hover:bg-[#1E3156] text-[#101D35] dark:text-slate-300 flex items-center justify-center transition-colors"
                     >
                       <X className="w-4 h-4" />
                     </button>
@@ -228,23 +309,25 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
 
       {/* Accepted Friends View */}
       {activeSubTab === 'friends' && (
-        <div className="bg-white border border-slate-200/80 rounded-2xl divide-y divide-slate-100 shadow-xs">
+        <div className="brothers-surface border-x-0 sm:border-x rounded-none sm:rounded-3xl divide-y divide-[#E3ECFA] dark:divide-[#1E3156] overflow-hidden">
           {acceptedFriends.length === 0 ? (
             <div className="p-8 text-center">
-              <Users className="w-8 h-8 text-blue-200 mx-auto mb-2" />
-              <p className="text-sm font-semibold text-slate-700">আপনার বন্ধু তালিকা খালি</p>
-              <p className="text-xs text-slate-500 mt-1">
-                বন্ধু খুঁজুন ট্যাব থেকে পরিচিত মানুষদের বন্ধু হিসেবে যোগ করুন।
+              <Users className="w-8 h-8 text-[#397BDB]/40 dark:text-[#8AB9FF]/40 mx-auto mb-2" />
+              <p className="text-sm font-semibold text-[#101D35] dark:text-slate-200">
+                {t('আপনার বন্ধু তালিকা খালি', 'Your friend list is empty')}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                {t(
+                  'বন্ধু খুঁজুন ট্যাব থেকে পরিচিত মানুষদের বন্ধু হিসেবে যোগ করুন।',
+                  'Find people you know in Discover to connect.'
+                )}
               </p>
             </div>
           ) : (
             acceptedFriends.map(({ friendship, user }) => {
               const online = isUserOnline(user);
               return (
-                <div
-                  key={friendship.id}
-                  className="p-4 flex items-center justify-between gap-3"
-                >
+                <div key={friendship.id} className="p-3.5 sm:p-4 flex items-center justify-between gap-2 sm:gap-3 hover:bg-[#EAF2FF]/45 dark:hover:bg-[#16243F] transition-colors">
                   <button
                     type="button"
                     onClick={() => onSelectUser(user.uid)}
@@ -254,17 +337,17 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                       <Avatar src={user.photoURL} name={user.displayName} size="lg" />
                       {online && (
                         <span
-                          aria-label="অনলাইন"
-                          className="w-3 h-3 rounded-full bg-emerald-500 border-2 border-white absolute bottom-0 right-0"
+                          aria-label={t('অনলাইন', 'Online')}
+                          className="w-3 h-3 rounded-full bg-emerald-500 border-2 border-white dark:border-[#0F1A2E] absolute bottom-0 right-0"
                         />
                       )}
                     </div>
                     <div className="min-w-0">
-                      <p className="text-sm font-bold text-slate-900 truncate">
+                      <p className="text-sm font-bold text-[#101D35] dark:text-slate-100 truncate">
                         {user.displayName}
                       </p>
-                      <p className="text-xs text-slate-500 truncate">
-                        {online ? 'এখন সক্রিয়' : user.bio || 'brothers সদস্য'}
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {online ? t('এখন সক্রিয়', 'Active now') : user.bio || t('BROTHERS সদস্য', 'BROTHERS member')}
                       </p>
                     </div>
                   </button>
@@ -273,17 +356,17 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onStartChat(user.uid)}
-                      className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors"
+                      className="inline-flex items-center gap-1.5 px-3.5 min-h-[44px] rounded-xl bg-gradient-to-r from-[#101D35] to-[#397BDB] hover:from-[#16243F] hover:to-[#4B8CE6] text-white text-xs font-semibold transition-all shadow-xs"
                     >
                       <MessageCircle className="w-4 h-4" />
-                      মেসেজ
+                      {t('মেসেজ', 'Message')}
                     </button>
                     <button
                       type="button"
                       disabled={busyId === friendship.id}
                       onClick={() => handleRemove(friendship.id)}
-                      aria-label="বন্ধু থেকে সরান"
-                      className="min-w-[40px] min-h-[40px] rounded-xl border border-slate-200 hover:border-red-200 hover:bg-red-50 hover:text-red-600 text-slate-600 flex items-center justify-center transition-colors"
+                      aria-label={t('বন্ধু থেকে সরান', 'Unfriend')}
+                      className="min-w-[44px] min-h-[44px] rounded-xl border border-[#D5E3F9] dark:border-[#1E3156] hover:border-red-200 hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-600 text-slate-600 dark:text-slate-300 flex items-center justify-center transition-colors"
                     >
                       <UserMinus className="w-4 h-4" />
                     </button>
@@ -297,25 +380,28 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
 
       {/* Discover People View */}
       {activeSubTab === 'discover' && (
-        <div className="bg-white border border-slate-200/80 rounded-2xl divide-y divide-slate-100 shadow-xs">
+        <div className="brothers-surface border-x-0 sm:border-x rounded-none sm:rounded-3xl divide-y divide-[#E3ECFA] dark:divide-[#1E3156] overflow-hidden">
           {otherUsers.length === 0 ? (
             <div className="p-8 text-center">
-              <Users className="w-8 h-8 text-blue-200 mx-auto mb-2" />
-              <p className="text-sm font-semibold text-slate-700">কোনো সদস্য পাওয়া যায়নি</p>
-              <p className="text-xs text-slate-500 mt-1">
-                অন্য কোনো নাম লিখে খুঁজে দেখুন অথবা নতুন অ্যাকাউন্ট তৈরি হলে এখানে দেখতে পাবেন।
+              <Users className="w-8 h-8 text-[#397BDB]/40 dark:text-[#8AB9FF]/40 mx-auto mb-2" />
+              <p className="text-sm font-semibold text-[#101D35] dark:text-slate-200">
+                {t('কোনো সদস্য পাওয়া যায়নি', 'No members found')}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                {t(
+                  'অন্য কোনো নাম লিখে খুঁজে দেখুন অথবা নতুন অ্যাকাউন্ট তৈরি হলে এখানে দেখতে পাবেন।',
+                  'Try searching another name.'
+                )}
               </p>
             </div>
           ) : (
             otherUsers.map((person) => {
               const { pairId } = getPairId(currentUser.uid, person.uid);
               const relation = friendshipMap.get(pairId);
+              const isFollowing = followingSet.has(person.uid);
 
               return (
-                <div
-                  key={person.uid}
-                  className="p-4 flex items-center justify-between gap-3"
-                >
+                <div key={person.uid} className="p-3.5 sm:p-4 flex items-center justify-between gap-2 sm:gap-3 hover:bg-[#EAF2FF]/45 dark:hover:bg-[#16243F] transition-colors">
                   <button
                     type="button"
                     onClick={() => onSelectUser(person.uid)}
@@ -323,25 +409,42 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                   >
                     <Avatar src={person.photoURL} name={person.displayName} size="lg" />
                     <div className="min-w-0">
-                      <p className="text-sm font-bold text-slate-900 truncate">
+                      <p className="text-sm font-bold text-[#101D35] dark:text-slate-100 truncate">
                         {person.displayName}
                       </p>
-                      <p className="text-xs text-slate-500 truncate">
-                        {person.bio || 'brothers সদস্য'}
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {person.bio || t('BROTHERS সদস্য', 'BROTHERS member')}
                       </p>
                     </div>
                   </button>
 
-                  <div className="shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busyId === `follow_${person.uid}`}
+                      onClick={() => handleToggleFollow(person, isFollowing)}
+                      aria-label={isFollowing ? t('আনফলো', 'Unfollow') : t('ফলো', 'Follow')}
+                      className={`min-w-[44px] min-h-[44px] px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1 transition-colors ${
+                        isFollowing
+                          ? 'bg-[#EAF2FF] dark:bg-[#1E3156] text-[#101D35] dark:text-white'
+                          : 'bg-[#F0F5FF] dark:bg-[#16243F] text-[#397BDB] dark:text-[#8AB9FF] hover:bg-[#EAF2FF]'
+                      }`}
+                    >
+                      {isFollowing ? <UserCheck className="w-4 h-4" /> : <UserPlus className="w-4 h-4" />}
+                      <span className="hidden sm:inline">
+                        {isFollowing ? t('ফলোয়িং', 'Following') : t('ফলো', 'Follow')}
+                      </span>
+                    </button>
+
                     {!relation && (
                       <button
                         type="button"
                         disabled={busyId === person.uid}
                         onClick={() => handleSend(person)}
-                        className="inline-flex items-center gap-1.5 px-3.5 min-h-[42px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-1.5 px-3 min-h-[44px] rounded-xl bg-gradient-to-r from-[#101D35] to-[#397BDB] hover:from-[#16243F] hover:to-[#4B8CE6] text-white text-xs font-semibold transition-all whitespace-nowrap shadow-xs"
                       >
-                        <UserPlus className="w-4 h-4" />
-                        বন্ধু যোগ করুন
+                        <Users className="w-4 h-4" />
+                        {t('বন্ধু যোগ', 'Add')}
                       </button>
                     )}
 
@@ -350,10 +453,10 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                         type="button"
                         disabled={busyId === relation.id}
                         onClick={() => handleRemove(relation.id)}
-                        className="inline-flex items-center gap-1.5 px-3.5 min-h-[42px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-1 px-3 min-h-[44px] rounded-xl bg-[#EAF2FF] dark:bg-[#16243F] hover:bg-[#DBE9FE] text-[#101D35] dark:text-slate-200 text-xs font-semibold transition-colors whitespace-nowrap"
                       >
                         <X className="w-4 h-4" />
-                        অনুরোধ বাতিল
+                        {t('বাতিল', 'Cancel')}
                       </button>
                     )}
 
@@ -362,10 +465,10 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                         type="button"
                         disabled={busyId === relation.id}
                         onClick={() => handleAccept(relation)}
-                        className="inline-flex items-center gap-1.5 px-3.5 min-h-[42px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-1 px-3 min-h-[44px] rounded-xl bg-gradient-to-r from-[#101D35] to-[#397BDB] text-white text-xs font-semibold transition-all whitespace-nowrap shadow-xs"
                       >
                         <Check className="w-4 h-4" />
-                        গ্রহণ করুন
+                        {t('গ্রহণ', 'Accept')}
                       </button>
                     )}
 
@@ -373,10 +476,10 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                       <button
                         type="button"
                         onClick={() => onStartChat(person.uid)}
-                        className="inline-flex items-center gap-1.5 px-3.5 min-h-[42px] rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-semibold transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-1 px-3 min-h-[44px] rounded-xl bg-[#EAF2FF] dark:bg-[#16243F] hover:bg-[#DBE9FE] text-[#101D35] dark:text-[#8AB9FF] text-xs font-semibold transition-colors whitespace-nowrap"
                       >
                         <MessageCircle className="w-4 h-4" />
-                        মেসেজ
+                        {t('মেসেজ', 'Chat')}
                       </button>
                     )}
                   </div>

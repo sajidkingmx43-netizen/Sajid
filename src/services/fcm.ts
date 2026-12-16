@@ -50,11 +50,13 @@ export interface FcmRegistrationResult {
 }
 
 export interface ForegroundChatPushPayload {
+  messageId?: string;
   senderId: string;
   senderName: string;
   senderPhoto: string;
   preview: string;
   conversationId: string;
+  groupName?: string;
 }
 
 interface NativeAndroidPushBridge {
@@ -71,6 +73,7 @@ interface NativeAndroidPushBridge {
   setOneSignalUser?: (uid: string) => void;
   logoutOneSignalUser?: () => void;
   getOneSignalId?: () => string | null;
+  setActiveConversation?: (conversationId: string) => void;
 }
 
 interface OneSignalLike {
@@ -108,11 +111,17 @@ declare global {
     __brothersOnNativeFcmToken?: (token: string) => void;
     __brothersOnNotificationTap?: (senderId: string) => void;
     __brothersOnNativePermissionResult?: (status: string) => void;
+    __brothersPendingChatTarget?: string;
   }
 }
 
 const TOKEN_STORAGE_PREFIX = 'brothers_fcm_token_id_';
 const PROMPTED_STORAGE_PREFIX = 'brothers_push_prompted_';
+const DEFAULT_HOSTED_PUSH_API_BASE =
+  'https://ais-pre-5xi7yag7v4g4u3g7fcchaa-579575187890.asia-southeast1.run.app';
+
+let activePushConversationId = '';
+let activePushTargetId = '';
 
 function safeStorageGet(key: string): string | null {
   try {
@@ -168,10 +177,29 @@ export function getVapidKey(): string {
 export function getPushApiBaseUrl(): string {
   const configured = (import.meta.env.VITE_PUSH_API_BASE_URL || '').trim().replace(/\/+$/, '');
   if (configured) return configured;
-  if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
-    return '';
+  if (typeof window !== 'undefined') {
+    const protocol = window.location?.protocol || '';
+    if (protocol.startsWith('http')) {
+      return '';
+    }
+    if (protocol === 'file:' || protocol === 'content:') {
+      return DEFAULT_HOSTED_PUSH_API_BASE;
+    }
   }
   return '';
+}
+
+export function setActivePushConversation(conversationId: string | null, targetId: string | null): void {
+  activePushConversationId = (conversationId || '').trim();
+  activePushTargetId = (targetId || '').trim();
+  const bridge = getNativeBridge();
+  if (bridge?.setActiveConversation) {
+    try {
+      bridge.setActiveConversation(activePushConversationId);
+    } catch {
+      // Ignore native bridge call errors
+    }
+  }
 }
 
 function hasPushBridgeMethods(candidate: unknown): candidate is NativeAndroidPushBridge {
@@ -296,10 +324,37 @@ async function ensureOneSignalWebSdk(): Promise<OneSignalLike | null> {
             });
           }
           OneSignal.Notifications?.addEventListener?.('click', (event) => {
-            const notif = (event as { notification?: { additionalData?: { senderId?: string }; data?: { senderId?: string } } })?.notification;
-            const senderId = notif?.additionalData?.senderId || notif?.data?.senderId || '';
-            if (typeof senderId === 'string' && senderId.trim() && window.__brothersOnNotificationTap) {
-              window.__brothersOnNotificationTap(senderId.trim());
+            const notif = (event as { notification?: { additionalData?: Record<string, unknown>; data?: Record<string, unknown> } })?.notification;
+            const additionalData = notif?.additionalData || notif?.data || {};
+            const target =
+              (typeof additionalData.chatTarget === 'string' && additionalData.chatTarget) ||
+              (typeof additionalData.conversationId === 'string' &&
+              additionalData.conversationId.startsWith('grp_')
+                ? additionalData.conversationId
+                : '') ||
+              (typeof additionalData.senderId === 'string' ? additionalData.senderId : '');
+            if (typeof target === 'string' && target.trim() && window.__brothersOnNotificationTap) {
+              window.__brothersOnNotificationTap(target.trim());
+            }
+          });
+          OneSignal.Notifications?.addEventListener?.('foregroundWillDisplay', (event) => {
+            const evObj = event as {
+              preventDefault?: () => void;
+              notification?: { additionalData?: Record<string, unknown>; data?: Record<string, unknown> };
+            };
+            const additionalData =
+              evObj?.notification?.additionalData || evObj?.notification?.data || {};
+            const incomingConvId =
+              typeof additionalData.conversationId === 'string'
+                ? additionalData.conversationId.trim()
+                : '';
+            const incomingSenderId =
+              typeof additionalData.senderId === 'string' ? additionalData.senderId.trim() : '';
+            if (
+              (activePushConversationId && incomingConvId === activePushConversationId) ||
+              (activePushTargetId && incomingSenderId === activePushTargetId)
+            ) {
+              evObj.preventDefault?.();
             }
           });
           window.clearTimeout(timeout);
@@ -690,7 +745,11 @@ export async function requestNotificationPermissionOnceAfterLogin(uid: string): 
   }
 
   const env = await getPushEnvironmentInfo();
-  if (env.mode !== 'android-bridge' && env.mode !== 'onesignal-sdk') {
+  if (
+    env.mode !== 'android-bridge' &&
+    env.mode !== 'onesignal-sdk' &&
+    !(env.mode === 'web-fcm' && Boolean(getVapidKey()))
+  ) {
     return;
   }
 
@@ -905,27 +964,31 @@ export async function unregisterDevicePush(uid: string): Promise<void> {
 export async function subscribeForegroundPushMessages(
   onChatMessage: (payload: ForegroundChatPushPayload) => void
 ): Promise<() => void> {
+  let fcmUnsub = () => {};
+
   const supported = await isWebFcmSupported();
   if (!supported || !getVapidKey()) {
-    return () => {};
+    return fcmUnsub;
   }
 
   try {
     const messaging = getMessaging();
-    const unsub = onMessage(messaging, (raw: MessagePayload) => {
+    fcmUnsub = onMessage(messaging, (raw: MessagePayload) => {
       const data = raw.data || {};
       const notif = raw.notification || {};
       onChatMessage({
+        messageId: data.messageId || undefined,
         senderId: data.senderId || '',
-        senderName: data.senderName || 'নতুন বার্তা',
+        senderName: data.senderName || 'BROTHERS Member',
         senderPhoto: data.senderPhoto || notif.icon || '',
-        preview: data.preview || notif.body || 'একটি নতুন মেসেজ পাঠিয়েছেন',
+        preview: data.preview || notif.body || 'Sent you a message',
         conversationId: data.conversationId || '',
+        groupName: data.groupName || undefined,
       });
     });
-    return unsub;
+    return fcmUnsub;
   } catch {
-    return () => {};
+    return fcmUnsub;
   }
 }
 
@@ -934,11 +997,20 @@ export async function notifyNewChatMessage(params: {
   conversationId: string;
   senderId: string;
   receiverId: string;
+  receiverIds?: string[];
+  groupName?: string;
   senderName?: string;
   senderPhoto?: string;
   preview: string;
 }): Promise<void> {
-  if (!params.receiverId || params.receiverId === params.senderId) return;
+  const targetList =
+    params.receiverIds && params.receiverIds.length > 0
+      ? params.receiverIds.filter((id) => id && id !== params.senderId)
+      : params.receiverId && params.receiverId !== params.senderId
+      ? [params.receiverId]
+      : [];
+
+  if (targetList.length === 0) return;
   const user = auth.currentUser;
   if (!user || user.uid !== params.senderId) return;
 
@@ -956,7 +1028,9 @@ export async function notifyNewChatMessage(params: {
       body: JSON.stringify({
         messageId: params.messageId,
         conversationId: params.conversationId,
-        receiverId: params.receiverId,
+        receiverId: targetList[0],
+        ...(params.receiverIds ? { receiverIds: targetList } : {}),
+        ...(params.groupName ? { groupName: params.groupName.slice(0, 60) } : {}),
         senderName: (params.senderName || user.displayName || '').slice(0, 60),
         senderPhoto:
           params.senderPhoto && params.senderPhoto.startsWith('https://')

@@ -49,12 +49,18 @@ export async function compressImageFile(
   return dataUrl;
 }
 
+const IMAGE_EXT_FALLBACK_RE = /\.(jpg|jpeg|png|webp|gif|heic|heif)$/i;
+
 export async function compressImageToAssets(
   file: File,
   maxWidth = 960,
   maxBytes = 280000
 ): Promise<{ dataUrl: string; blob: Blob }> {
-  if (!file.type.startsWith('image/')) {
+  const hasImageMime = file.type.startsWith('image/');
+  const hasImageExt =
+    (!file.type || file.type === 'application/octet-stream') &&
+    IMAGE_EXT_FALLBACK_RE.test(file.name);
+  if (!hasImageMime && !hasImageExt) {
     throw new Error('দয়া করে একটি সঠিক ছবি ফাইল নির্বাচন করুন।');
   }
 
@@ -68,7 +74,8 @@ export async function compressImageToAssets(
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const image = new Image();
     image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('ছবিটি লোড করা যায়নি।'));
+    image.onerror = () =>
+      reject(new Error('এই ছবির ফরম্যাটটি ব্রাউজারে সমর্থিত নয়। JPG বা PNG ছবি ব্যবহার করুন।'));
     image.src = rawDataUrl;
   });
 

@@ -41,9 +41,14 @@ export class ErrorBoundary extends Component<Props, State> {
               <ShieldAlert className="w-6 h-6" />
             </div>
             <h2 className="text-lg font-bold text-slate-900 mb-2">দুঃখিত, একটি সমস্যা হয়েছে</h2>
-            <p className="text-sm text-slate-600 mb-5 leading-relaxed">
+            <p className="text-sm text-slate-600 mb-4 leading-relaxed">
               অ্যাপটি রিলোড করে আবার চেষ্টা করুন। সমস্যা থেকে গেলে আপনার সংযোগ পরীক্ষা করুন।
             </p>
+            {this.state.message && (
+              <p className="mb-4 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 break-words">
+                {this.state.message}
+              </p>
+            )}
             <button
               type="button"
               onClick={this.handleReload}

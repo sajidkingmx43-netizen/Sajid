@@ -1,5 +1,5 @@
 /**
- * Security Rules Verification Spec — brothers Social Media
+ * Security Rules Verification Spec — brothers Social Media & Messenger
  * Documents the Dirty Dozen attack payloads verified against firestore.rules.
  */
 
@@ -103,10 +103,26 @@ export const DIRTY_DOZEN_TESTS: DirtyDozenCase[] = [
   },
   {
     id: 12,
-    name: 'ID & Raw Video Poisoning',
-    collection: 'posts/invalid!@#id',
+    name: 'ID, Media Poisoning & Blocked Messenger Enforcement',
+    collection: 'messages/m1',
     operation: 'create',
     expected: 'PERMISSION_DENIED',
-    reason: 'isValidId() rejects special characters and isValidPost/isValidMessage enforce https:// + <=2048 chars on videoURL',
+    reason: 'isValidId/https-only media URL checks, blockedBy enforcement, and per-user self-map diff rules block tampering',
+  },
+  {
+    id: 13,
+    name: 'Unauthorized Admin Report Listing',
+    collection: 'reports',
+    operation: 'list',
+    expected: 'PERMISSION_DENIED',
+    reason: 'reports list is restricted strictly to isAdmin() verified accounts',
+  },
+  {
+    id: 14,
+    name: 'Cross-User Saved Post Tampering',
+    collection: 'users/victimUid/savedPosts/p1',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    reason: 'savedPosts strictly requires isOwner(userId)',
   },
 ];

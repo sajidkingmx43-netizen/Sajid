@@ -1,0 +1,23 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "typing": {
+      "$conversationId": {
+        ".read": "auth != null && ($conversationId.contains(auth.uid) || root.child('conversationMembers').child($conversationId).child(auth.uid).val() === true)",
+        "$uid": {
+          ".write": "auth != null && auth.uid === $uid && ($conversationId.contains(auth.uid) || root.child('conversationMembers').child($conversationId).child(auth.uid).val() === true)",
+          ".validate": "newData.val() === null || (newData.hasChildren(['isTyping', 'updatedAt']) && newData.child('isTyping').isBoolean() && newData.child('updatedAt').isNumber())"
+        }
+      }
+    },
+    "conversationMembers": {
+      "$conversationId": {
+        "$uid": {
+          ".read": "auth != null && auth.uid === $uid",
+          ".write": "auth != null && auth.uid === $uid && newData.isBoolean()"
+        }
+      }
+    }
+  }
+}

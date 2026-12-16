@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
+import { useAppPreferences } from '../utils/i18n';
 
 interface AvatarProps {
   src?: string;
@@ -22,12 +23,17 @@ export const Avatar: React.FC<AvatarProps> = ({
   className = '',
 }) => {
   const [imgError, setImgError] = useState(false);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [src]);
+
   const initial = (name?.trim()?.[0] || 'B').toUpperCase();
   const showImage = Boolean(src && !imgError);
 
   return (
     <div
-      className={`relative shrink-0 rounded-full overflow-hidden bg-gradient-to-br from-blue-600 to-blue-700 text-white font-display font-bold flex items-center justify-center select-none ${SIZE_CLASSES[size]} ${className}`}
+      className={`relative shrink-0 rounded-full overflow-hidden bg-gradient-to-br from-[#397BDB] to-[#101D35] text-white font-display font-bold flex items-center justify-center select-none ring-1 ring-[#101D35]/10 dark:ring-white/10 ${SIZE_CLASSES[size]} ${className}`}
     >
       {showImage ? (
         <img
@@ -55,17 +61,24 @@ export const ResilientImage: React.FC<ResilientImageProps> = ({
   src,
   alt,
   className = '',
-  fallbackLabel = 'ছবি লোড করা যায়নি',
+  fallbackLabel,
 }) => {
+  const { t } = useAppPreferences();
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
 
   if (!src || failed) {
     return (
       <div
-        className={`w-full flex flex-col items-center justify-center bg-gradient-to-br from-blue-50 via-slate-50 to-blue-100 text-blue-700 p-6 ${className}`}
+        className={`w-full flex flex-col items-center justify-center bg-gradient-to-br from-[#EAF2FF] via-white to-[#DCEAFF] dark:from-[#0F1A2E] dark:via-[#101D35] dark:to-[#16243F] text-[#397BDB] dark:text-[#7BB2FF] p-6 ${className}`}
       >
-        <ImageIcon className="w-7 h-7 mb-1.5 opacity-70" />
-        <span className="text-xs font-medium text-slate-600">{fallbackLabel}</span>
+        <ImageIcon className="w-7 h-7 mb-1.5 opacity-75" />
+        <span className="text-xs font-medium text-[#101D35]/70 dark:text-[#EAF2FF]/70">
+          {fallbackLabel || t('ছবি লোড করা যায়নি', 'Failed to load image')}
+        </span>
       </div>
     );
   }

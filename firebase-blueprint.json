@@ -34,6 +34,18 @@
         "isPublic": {
           "type": "boolean"
         },
+        "privacyMode": {
+          "type": "string",
+          "enum": ["public", "friends"]
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["light", "dark"]
+        },
+        "language": {
+          "type": "string",
+          "enum": ["bn", "en"]
+        },
         "isOnline": {
           "type": "boolean"
         },
@@ -73,6 +85,23 @@
       },
       "required": ["email", "createdAt"]
     },
+    "SavedPost": {
+      "title": "SavedPost",
+      "description": "Owner-only bookmarked post or reel reference.",
+      "type": "object",
+      "properties": {
+        "postId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "savedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["postId", "savedAt"]
+    },
     "FcmToken": {
       "title": "FcmToken",
       "description": "FCM push notification device token registered for a user.",
@@ -108,7 +137,7 @@
     },
     "Post": {
       "title": "Post",
-      "description": "A social news feed post with text and optional photo.",
+      "description": "A social news feed post or Reel with text, photo, or hosted video.",
       "type": "object",
       "properties": {
         "authorId": {
@@ -132,6 +161,10 @@
           "minLength": 0,
           "maxLength": 2000
         },
+        "hashtags": {
+          "type": "array",
+          "description": "Normalized hashtags extracted from the post caption."
+        },
         "imageURL": {
           "type": "string",
           "minLength": 0,
@@ -151,6 +184,9 @@
           "type": "string",
           "enum": ["text", "image", "video"]
         },
+        "isReel": {
+          "type": "boolean"
+        },
         "visibility": {
           "type": "string",
           "enum": ["public"]
@@ -158,7 +194,14 @@
         "likesCount": {
           "type": "number"
         },
+        "reactions": {
+          "type": "object",
+          "description": "Per-user reaction type map (like, love, haha, wow, sad, angry)."
+        },
         "commentsCount": {
+          "type": "number"
+        },
+        "sharesCount": {
           "type": "number"
         },
         "lastCommentId": {
@@ -203,7 +246,7 @@
     },
     "PostComment": {
       "title": "PostComment",
-      "description": "Comment document under a post.",
+      "description": "Comment or reply document under a post.",
       "type": "object",
       "properties": {
         "postId": {
@@ -232,6 +275,16 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 1000
+        },
+        "parentCommentId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "replyToName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60
         },
         "createdAt": {
           "type": "string",
@@ -276,9 +329,112 @@
       },
       "required": ["users", "requesterId", "receiverId", "status", "createdAt", "updatedAt"]
     },
+    "Follow": {
+      "title": "Follow",
+      "description": "One-way creator follow relationship keyed by followerId_followingId.",
+      "type": "object",
+      "properties": {
+        "followerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "followingId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["followerId", "followingId", "isPublic", "createdAt"]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "Community safety report submitted by an authenticated user for admin review.",
+      "type": "object",
+      "properties": {
+        "reporterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "reporterName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["post", "video", "user"]
+        },
+        "targetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "targetAuthorId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "details": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "resolved", "dismissed"]
+        },
+        "reviewedBy": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "reviewedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["reporterId", "reporterName", "targetType", "targetId", "reason", "status", "createdAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Authorized moderator account record.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "role", "createdAt"]
+    },
     "Notification": {
       "title": "Notification",
-      "description": "Activity notification for likes, comments, and friend events.",
+      "description": "Activity notification for likes, comments, friend events, and follows.",
       "type": "object",
       "properties": {
         "recipientId": {
@@ -305,7 +461,7 @@
         },
         "type": {
           "type": "string",
-          "enum": ["like", "comment", "friend_request", "friend_accept"]
+          "enum": ["like", "comment", "friend_request", "friend_accept", "follow"]
         },
         "postId": {
           "type": "string",
@@ -329,7 +485,7 @@
     },
     "Conversation": {
       "title": "Conversation",
-      "description": "One-to-one private Messenger conversation between two accepted friends.",
+      "description": "One-to-one or group Messenger conversation thread with pin, mute, archive, block, and typing state.",
       "type": "object",
       "properties": {
         "conversationId": {
@@ -337,9 +493,32 @@
           "minLength": 1,
           "maxLength": 260
         },
+        "type": {
+          "type": "string",
+          "enum": ["direct", "group"]
+        },
         "participants": {
           "type": "array",
-          "description": "Sorted pair of the two participant UIDs."
+          "description": "Participant UIDs (sorted pair for 1-on-1 direct chat, 2-30 members for group chat)."
+        },
+        "groupName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "groupPhoto": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 450000
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "adminIds": {
+          "type": "array",
+          "description": "UIDs of group admins."
         },
         "lastMessage": {
           "type": "string",
@@ -359,6 +538,37 @@
           "type": "object",
           "description": "Unread message count per participant UID."
         },
+        "pinnedMessageId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "pinnedMessagePreview": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "pinnedBy": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "mutedBy": {
+          "type": "object",
+          "description": "Per-user mute flags."
+        },
+        "archivedBy": {
+          "type": "object",
+          "description": "Per-user archive flags."
+        },
+        "blockedBy": {
+          "type": "object",
+          "description": "Per-user block flags for 1-on-1 chats."
+        },
+        "typingBy": {
+          "type": "object",
+          "description": "Per-user last typing timestamp in epoch ms."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -368,7 +578,7 @@
     },
     "Message": {
       "title": "Message",
-      "description": "Private chat message inside a 1-on-1 conversation.",
+      "description": "Private chat message supporting text, image, video, voice note, document, reply, forward, reactions, edit, delivery/read receipts, and delete states.",
       "type": "object",
       "properties": {
         "messageId": {
@@ -384,7 +594,7 @@
         },
         "participants": {
           "type": "array",
-          "description": "Sorted pair of participant UIDs matching the parent conversation."
+          "description": "Participant UIDs matching the parent conversation."
         },
         "senderId": {
           "type": "string",
@@ -412,9 +622,70 @@
           "minLength": 0,
           "maxLength": 150000
         },
+        "audioURL": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "audioDuration": {
+          "type": "number"
+        },
+        "fileURL": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "fileSize": {
+          "type": "number"
+        },
+        "fileMime": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
         "mediaType": {
           "type": "string",
-          "enum": ["text", "image", "video"]
+          "enum": ["text", "image", "video", "audio", "document"]
+        },
+        "replyTo": {
+          "type": "object",
+          "description": "Quoted message snapshot when replying."
+        },
+        "forwardedFrom": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60
+        },
+        "reactions": {
+          "type": "object",
+          "description": "Map of participant UID to emoji reaction."
+        },
+        "deliveredTo": {
+          "type": "object",
+          "description": "Map of participant UID to delivery boolean."
+        },
+        "readBy": {
+          "type": "object",
+          "description": "Map of participant UID to seen boolean."
+        },
+        "isEdited": {
+          "type": "boolean"
+        },
+        "editedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "deletedFor": {
+          "type": "object",
+          "description": "Map of participant UID to deleted-for-me flag."
+        },
+        "deletedForEveryone": {
+          "type": "boolean"
         },
         "createdAt": {
           "type": "string",
@@ -436,13 +707,17 @@
       "schema": { "$ref": "#/entities/UserPrivate" },
       "description": "Owner-only private user PII (email) and notification preferences."
     },
+    "/users/{userId}/savedPosts/{postId}": {
+      "schema": { "$ref": "#/entities/SavedPost" },
+      "description": "Owner-only bookmarked posts and reels."
+    },
     "/users/{userId}/fcmTokens/{tokenId}": {
       "schema": { "$ref": "#/entities/FcmToken" },
       "description": "Owner-only FCM device push registration tokens supporting multiple devices."
     },
     "/posts/{postId}": {
       "schema": { "$ref": "#/entities/Post" },
-      "description": "News feed posts created by community members."
+      "description": "News feed posts and Reels created by community members."
     },
     "/posts/{postId}/likes/{userId}": {
       "schema": { "$ref": "#/entities/PostLike" },
@@ -450,11 +725,23 @@
     },
     "/posts/{postId}/comments/{commentId}": {
       "schema": { "$ref": "#/entities/PostComment" },
-      "description": "Comments attached to a post."
+      "description": "Comments and replies attached to a post."
     },
     "/friendships/{pairId}": {
       "schema": { "$ref": "#/entities/Friendship" },
       "description": "Friend requests and accepted friendships keyed by sorted UID pair."
+    },
+    "/follows/{followId}": {
+      "schema": { "$ref": "#/entities/Follow" },
+      "description": "Creator follow edges keyed by followerId_followingId."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/Report" },
+      "description": "Safety reports readable and reviewable by authorized admins."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Authorized admin roles."
     },
     "/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/Notification" },
@@ -462,11 +749,11 @@
     },
     "/conversations/{conversationId}": {
       "schema": { "$ref": "#/entities/Conversation" },
-      "description": "One-to-one private chat threads keyed by sorted UID pair."
+      "description": "One-to-one and group Messenger threads strictly readable only by participants."
     },
     "/messages/{messageId}": {
       "schema": { "$ref": "#/entities/Message" },
-      "description": "Private chat messages strictly readable only by conversation participants."
+      "description": "Private 1-on-1 and group chat messages strictly readable only by conversation participants."
     }
   }
 }

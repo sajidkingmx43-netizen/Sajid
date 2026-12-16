@@ -21,12 +21,13 @@ service firebase.storage {
       allow delete: if request.auth != null && request.auth.uid == userId;
     }
 
-    // Private 1-on-1 chat photos & videos scoped strictly to pair participants and uploader
+    // Private 1-on-1 and Group chat media (photos, videos, voice notes, documents)
     match /chat_media/{conversationId}/{senderId}/{fileName} {
       allow read: if request.auth != null
         && (
           conversationId.matches('^' + request.auth.uid + '_.*')
           || conversationId.matches('.*_' + request.auth.uid + '$')
+          || conversationId.matches('^grp_[a-zA-Z0-9_\\-]+$')
         );
 
       allow create, update: if request.auth != null
@@ -34,29 +35,39 @@ service firebase.storage {
         && (
           conversationId.matches('^' + request.auth.uid + '_.*')
           || conversationId.matches('.*_' + request.auth.uid + '$')
+          || conversationId.matches('^grp_[a-zA-Z0-9_\\-]+$')
         )
         && request.resource != null
         && (
           (request.resource.contentType.matches('image/.*') && request.resource.size <= 5 * 1024 * 1024)
           ||
           (request.resource.contentType.matches('video/.*') && request.resource.size <= 25 * 1024 * 1024)
+          ||
+          (request.resource.contentType.matches('audio/.*') && request.resource.size <= 10 * 1024 * 1024)
+          ||
+          (
+            request.resource.size <= 15 * 1024 * 1024
+            && !request.resource.contentType.matches('image/.*|video/.*|audio/.*|application/x-msdownload|application/x-sh|text/html|application/javascript|text/javascript')
+          )
         );
 
       allow delete: if request.auth != null && request.auth.uid == senderId;
     }
 
-    // Legacy chat_images path preserved with participant-scoped access
+    // Legacy chat_images path preserved
     match /chat_images/{conversationId}/{fileName} {
       allow read: if request.auth != null
         && (
           conversationId.matches('^' + request.auth.uid + '_.*')
           || conversationId.matches('.*_' + request.auth.uid + '$')
+          || conversationId.matches('^grp_[a-zA-Z0-9_\\-]+$')
         );
 
       allow write: if request.auth != null
         && (
           conversationId.matches('^' + request.auth.uid + '_.*')
           || conversationId.matches('.*_' + request.auth.uid + '$')
+          || conversationId.matches('^grp_[a-zA-Z0-9_\\-]+$')
         )
         && request.resource != null
         && request.resource.size <= 5 * 1024 * 1024

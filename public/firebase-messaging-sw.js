@@ -13,32 +13,54 @@ firebase.initializeApp({
 
 const messaging = firebase.messaging();
 const BROTHERS_ICON = '/assets/aistudio/file_0000000008a0820ba7762e09927b1bd1_05d57450.png';
+const recentSwMessageIds = new Set();
 
 messaging.onBackgroundMessage((payload) => {
   const data = payload?.data || {};
   const notification = payload?.notification || {};
+  const messageId = typeof data.messageId === 'string' ? data.messageId.trim() : '';
 
-  const senderName = data.senderName || '';
-  const messagePreview = data.preview || notification.body || 'নতুন একটি বার্তা এসেছে';
-  const title = notification.title || 'BROTHERS';
-  const body =
-    notification.body ||
-    (senderName ? `${senderName}: ${messagePreview}` : messagePreview);
+  if (messageId) {
+    if (recentSwMessageIds.has(messageId)) {
+      return Promise.resolve();
+    }
+    recentSwMessageIds.add(messageId);
+    if (recentSwMessageIds.size > 100) {
+      const oldest = recentSwMessageIds.values().next().value;
+      if (oldest) recentSwMessageIds.delete(oldest);
+    }
+  }
 
+  const senderName = (data.senderName || '').trim();
+  const messagePreview = (data.preview || notification.body || 'Sent you a message').trim();
   const senderId = data.senderId || '';
   const conversationId = data.conversationId || '';
+  const groupName = (data.groupName || '').trim();
+  const chatTarget =
+    data.chatTarget ||
+    (conversationId.startsWith('grp_') ? conversationId : senderId);
+  const effectiveTitle = groupName ? groupName : notification.title || 'BROTHERS';
+  const body = senderName
+    ? `${senderName} sent you a message: ${messagePreview}`
+    : notification.body || messagePreview;
   const icon = data.senderPhoto || notification.icon || BROTHERS_ICON;
 
-  return self.registration.showNotification(title, {
+  return self.registration.showNotification(effectiveTitle, {
     body,
     icon,
     badge: BROTHERS_ICON,
-    tag: conversationId ? `chat-${conversationId}` : 'brothers-message',
+    tag: messageId
+      ? `msg-${messageId}`
+      : conversationId
+      ? `chat-${conversationId}`
+      : 'brothers-message',
     renotify: true,
     data: {
+      messageId,
       senderId,
       conversationId,
-      url: senderId ? `/?chat=${encodeURIComponent(senderId)}` : '/',
+      chatTarget,
+      url: chatTarget ? `/?chat=${encodeURIComponent(chatTarget)}` : '/',
     },
   });
 });
@@ -48,7 +70,10 @@ self.addEventListener('notificationclick', (event) => {
   const data = event.notification.data || {};
   const senderId = data.senderId || '';
   const conversationId = data.conversationId || '';
-  const targetUrl = data.url || (senderId ? `/?chat=${encodeURIComponent(senderId)}` : '/');
+  const chatTarget =
+    data.chatTarget ||
+    (conversationId.startsWith('grp_') ? conversationId : senderId);
+  const targetUrl = data.url || (chatTarget ? `/?chat=${encodeURIComponent(chatTarget)}` : '/');
 
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
@@ -56,7 +81,7 @@ self.addEventListener('notificationclick', (event) => {
         if (client.url.startsWith(self.location.origin) && 'focus' in client) {
           client.postMessage({
             type: 'BROTHERS_OPEN_CHAT',
-            senderId,
+            senderId: chatTarget,
             conversationId,
           });
           return client.focus();

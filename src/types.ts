@@ -1,8 +1,22 @@
 import type { Timestamp } from 'firebase/firestore';
 
-export type NavTab = 'home' | 'friends' | 'chat' | 'notifications' | 'profile';
+export type NavTab =
+  | 'home'
+  | 'friends'
+  | 'reels'
+  | 'chat'
+  | 'notifications'
+  | 'profile'
+  | 'settings'
+  | 'admin';
 
-export type MediaType = 'text' | 'image' | 'video';
+export type MediaType = 'text' | 'image' | 'video' | 'audio' | 'document';
+
+export type ReactionType = 'like' | 'love' | 'haha' | 'wow' | 'sad' | 'angry';
+
+export type AppLanguage = 'bn' | 'en';
+export type AppTheme = 'light' | 'dark';
+export type AppThemeMode = 'light' | 'dark' | 'auto';
 
 export interface UserPublic {
   uid: string;
@@ -11,6 +25,9 @@ export interface UserPublic {
   photoURL: string;
   coverURL: string;
   isPublic: boolean;
+  privacyMode?: 'public' | 'friends';
+  theme?: AppTheme;
+  language?: AppLanguage;
   isOnline?: boolean;
   lastSeen?: Timestamp;
   createdAt?: Timestamp;
@@ -23,13 +40,17 @@ export interface Post {
   authorName: string;
   authorPhoto: string;
   text: string;
+  hashtags?: string[];
   imageURL: string;
   videoURL?: string;
   videoThumbURL?: string;
-  mediaType?: MediaType;
+  mediaType?: 'text' | 'image' | 'video';
+  isReel?: boolean;
   visibility: 'public';
   likesCount: number;
+  reactions?: Record<string, ReactionType>;
   commentsCount: number;
+  sharesCount?: number;
   lastCommentId?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -42,6 +63,8 @@ export interface PostComment {
   authorName: string;
   authorPhoto: string;
   text: string;
+  parentCommentId?: string;
+  replyToName?: string;
   createdAt?: Timestamp;
 }
 
@@ -55,7 +78,35 @@ export interface Friendship {
   updatedAt?: Timestamp;
 }
 
-export type NotificationType = 'like' | 'comment' | 'friend_request' | 'friend_accept';
+export interface FollowEdge {
+  id: string;
+  followerId: string;
+  followingId: string;
+  isPublic?: boolean;
+  createdAt?: Timestamp;
+}
+
+export interface SafetyReport {
+  id: string;
+  reporterId: string;
+  reporterName: string;
+  targetType: 'post' | 'video' | 'user';
+  targetId: string;
+  targetAuthorId?: string;
+  reason: string;
+  details?: string;
+  status: 'open' | 'resolved' | 'dismissed';
+  reviewedBy?: string;
+  reviewedAt?: Timestamp;
+  createdAt?: Timestamp;
+}
+
+export type NotificationType =
+  | 'like'
+  | 'comment'
+  | 'friend_request'
+  | 'friend_accept'
+  | 'follow';
 
 export interface NotificationItem {
   id: string;
@@ -70,26 +121,61 @@ export interface NotificationItem {
   createdAt?: Timestamp;
 }
 
+export interface ReplyPreview {
+  messageId: string;
+  senderId: string;
+  senderName: string;
+  preview: string;
+  mediaType?: MediaType;
+}
+
 export interface Conversation {
   conversationId: string;
-  participants: [string, string];
+  type?: 'direct' | 'group';
+  participants: string[];
+  groupName?: string;
+  groupPhoto?: string;
+  createdBy?: string;
+  adminIds?: string[];
   lastMessage: string;
   lastMessageSenderId: string;
   lastMessageTime?: Timestamp;
   unreadCounts: Record<string, number>;
+  pinnedMessageId?: string;
+  pinnedMessagePreview?: string;
+  pinnedBy?: string;
+  mutedBy?: Record<string, boolean>;
+  archivedBy?: Record<string, boolean>;
+  blockedBy?: Record<string, boolean>;
+  typingBy?: Record<string, number>;
   createdAt?: Timestamp;
 }
 
 export interface ChatMessage {
   messageId: string;
   conversationId: string;
-  participants: [string, string];
+  participants: string[];
   senderId: string;
   text: string;
   imageURL: string;
   videoURL?: string;
   videoThumbURL?: string;
+  audioURL?: string;
+  audioDuration?: number;
+  fileURL?: string;
+  fileName?: string;
+  fileSize?: number;
+  fileMime?: string;
   mediaType?: MediaType;
+  replyTo?: ReplyPreview;
+  forwardedFrom?: string;
+  reactions?: Record<string, string>;
+  deliveredTo?: Record<string, boolean>;
+  readBy?: Record<string, boolean>;
+  isEdited?: boolean;
+  editedAt?: Timestamp;
+  deletedFor?: Record<string, boolean>;
+  deletedForEveryone?: boolean;
   createdAt?: Timestamp;
   isRead: boolean;
 }

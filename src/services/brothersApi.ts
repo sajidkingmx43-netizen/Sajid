@@ -2,75 +2,167 @@ import type { User } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocFromServer,
   increment,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   writeBatch,
+  type Query,
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
+  onDisconnect,
+  onValue,
+  ref as rtdbRef,
+  remove as rtdbRemove,
+  set as rtdbSet,
+} from 'firebase/database';
+import {
+  auth,
   db,
   handleFirestoreError,
   isFirestoreBackgroundWritesPaused,
   noteFirestoreWriteResult,
   OperationType,
+  reportFirestoreSubscriptionError,
+  rtdb,
 } from '../firebase';
 import { notifyNewChatMessage } from './fcm';
 import type {
+  AppLanguage,
+  AppTheme,
   ChatMessage,
   Conversation,
+  FollowEdge,
   Friendship,
+  MediaType,
   NotificationItem,
   Post,
   PostComment,
+  ReactionType,
+  ReplyPreview,
+  SafetyReport,
   UserPublic,
 } from '../types';
 import { compressImageToAssets, COVER_PRESETS } from '../utils/image';
-import {
-  deleteStorageUrlQuietly,
-  generateVideoThumbnail,
-  inferVideoContentType,
-  inferVideoExtension,
-  uploadMediaToStorage,
-  validateImageFile,
-  validateVideoFile,
-} from '../utils/media';
+import { validateImageFile } from '../utils/media';
 
 const clampStr = (value: string, max: number) => value.trim().slice(0, max);
+
+export const PRIMARY_ADMIN_EMAIL = 'sajidkingmx43@gmail.com';
+
+export function isVerifiedPrimaryAdmin(user: User | null | undefined): boolean {
+  if (!user || !user.email) return false;
+  return (
+    user.emailVerified &&
+    user.email.trim().toLowerCase() === PRIMARY_ADMIN_EMAIL.toLowerCase()
+  );
+}
+
+export function extractHashtags(text: string): string[] {
+  const matches = text.match(/#([\p{L}\p{N}_]{1,36})/gu) || [];
+  const normalized = Array.from(
+    new Set(matches.map((tag) => tag.slice(1).toLowerCase()))
+  );
+  return normalized.slice(0, 15);
+}
 
 export function getPairId(uidA: string, uidB: string): { pairId: string; users: [string, string] } {
   const sorted = [uidA, uidB].sort() as [string, string];
   return { pairId: `${sorted[0]}_${sorted[1]}`, users: sorted };
 }
 
+export function getFollowId(followerId: string, followingId: string): string {
+  return `${followerId}_${followingId}`;
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  timeoutMessage: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(timeoutMessage)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+let pendingSignupName = '';
+
+export function setPendingSignupName(name: string): void {
+  pendingSignupName = clampStr(name, 60);
+}
+
+export function getPendingSignupName(): string {
+  return pendingSignupName;
+}
+
+export function buildFallbackUserProfile(user: User, preferredName?: string): UserPublic {
+  const fallbackName =
+    preferredName?.trim() ||
+    pendingSignupName ||
+    user.displayName?.trim() ||
+    user.email?.split('@')[0] ||
+    'নতুন বন্ধু';
+  const safeName = clampStr(fallbackName, 60) || 'নতুন বন্ধু';
+  const safePhoto =
+    user.photoURL && user.photoURL.length <= 450000 ? user.photoURL : '';
+
+  return {
+    uid: user.uid,
+    displayName: safeName,
+    bio: 'brothers কমিউনিটিতে স্বাগতম!',
+    photoURL: safePhoto,
+    coverURL: COVER_PRESETS[0].url,
+    isPublic: true,
+    privacyMode: 'public',
+  };
+}
+
 export async function ensureUserProfile(
   user: User,
   preferredName?: string,
-  createIfMissing = true
+  createIfMissing = true,
+  strict = false
 ): Promise<UserPublic> {
   const userPath = `users/${user.uid}`;
   const userRef = doc(db, 'users', user.uid);
+  const resolvedPreferred = preferredName?.trim() || pendingSignupName || undefined;
+  const fallbackProfile = buildFallbackUserProfile(user, resolvedPreferred);
+
   try {
-    const snap = await getDoc(userRef);
+    const snap = await withTimeout(
+      getDoc(userRef),
+      8000,
+      'Firestore profile lookup timed out'
+    );
     if (snap.exists()) {
+      pendingSignupName = '';
       const raw = snap.data() as Partial<UserPublic>;
       return {
         uid: typeof raw.uid === 'string' && raw.uid ? raw.uid : user.uid,
         displayName:
           typeof raw.displayName === 'string' && raw.displayName.trim()
             ? raw.displayName
-            : preferredName?.trim() ||
-              user.displayName?.trim() ||
-              user.email?.split('@')[0] ||
-              'নতুন বন্ধু',
+            : fallbackProfile.displayName,
         bio: typeof raw.bio === 'string' ? raw.bio : '',
         photoURL: typeof raw.photoURL === 'string' ? raw.photoURL : '',
         coverURL:
@@ -78,6 +170,9 @@ export async function ensureUserProfile(
             ? raw.coverURL
             : COVER_PRESETS[0].url,
         isPublic: raw.isPublic ?? true,
+        privacyMode: raw.privacyMode === 'friends' ? 'friends' : 'public',
+        theme: raw.theme === 'dark' ? 'dark' : 'light',
+        language: raw.language === 'en' ? 'en' : 'bn',
         isOnline: Boolean(raw.isOnline),
         lastSeen: raw.lastSeen,
         createdAt: raw.createdAt,
@@ -85,54 +180,67 @@ export async function ensureUserProfile(
       };
     }
 
-    const fallbackName =
-      preferredName?.trim() ||
-      user.displayName?.trim() ||
-      user.email?.split('@')[0] ||
-      'নতুন বন্ধু';
-    const safeName = clampStr(fallbackName, 60) || 'নতুন বন্ধু';
-    const safePhoto =
-      user.photoURL && user.photoURL.length <= 450000 ? user.photoURL : '';
-    const defaultCover = COVER_PRESETS[0].url;
-
-    const fallbackProfile: UserPublic = {
-      uid: user.uid,
-      displayName: safeName,
-      bio: 'brothers কমিউনিটিতে স্বাগতম!',
-      photoURL: safePhoto,
-      coverURL: defaultCover,
-      isPublic: true,
-    };
-
     if (!createIfMissing || isFirestoreBackgroundWritesPaused()) {
       return fallbackProfile;
     }
 
-    const batch = writeBatch(db);
     const profilePayload = {
       uid: user.uid,
-      displayName: safeName,
-      bio: 'brothers কমিউনিটিতে স্বাগতম!',
-      photoURL: safePhoto,
-      coverURL: defaultCover,
+      displayName: fallbackProfile.displayName,
+      bio: fallbackProfile.bio,
+      photoURL: fallbackProfile.photoURL,
+      coverURL: fallbackProfile.coverURL,
       isPublic: true,
+      privacyMode: 'public',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
 
-    batch.set(userRef, profilePayload);
+    try {
+      await withTimeout(
+        setDoc(userRef, profilePayload),
+        8000,
+        'Firestore profile write timed out'
+      );
+    } catch (firstWriteErr) {
+      // Retry once in case Auth token propagation lagged slightly on signup
+      await withTimeout(
+        setDoc(userRef, profilePayload),
+        8000,
+        firstWriteErr instanceof Error ? firstWriteErr.message : 'Firestore profile write timed out'
+      );
+    }
+    pendingSignupName = '';
 
     const safeEmail = clampStr(user.email || `${user.uid}@brothers.app`, 120);
-    batch.set(doc(db, 'users', user.uid, 'private', 'info'), {
-      email: safeEmail,
-      createdAt: serverTimestamp(),
-    });
-
-    await batch.commit();
+    const privateRef = doc(db, 'users', user.uid, 'private', 'info');
+    try {
+      const privateSnap = await withTimeout(
+        getDoc(privateRef),
+        3500,
+        'Private info check timed out'
+      );
+      if (!privateSnap.exists()) {
+        await withTimeout(
+          setDoc(privateRef, {
+            email: safeEmail,
+            createdAt: serverTimestamp(),
+          }),
+          3500,
+          'Private info write timed out'
+        );
+      }
+    } catch (privateErr) {
+      console.warn('Non-fatal private profile sync warning:', privateErr);
+    }
 
     return fallbackProfile;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, userPath);
+    if (strict) {
+      handleFirestoreError(error, OperationType.WRITE, userPath);
+    }
+    console.warn(`ensureUserProfile fallback at ${userPath}:`, error);
+    return fallbackProfile;
   }
 }
 
@@ -143,6 +251,9 @@ export async function updateUserProfile(
     bio: string;
     photoURL: string;
     coverURL: string;
+    privacyMode?: 'public' | 'friends';
+    theme?: AppTheme;
+    language?: AppLanguage;
   }
 ): Promise<void> {
   const path = `users/${uid}`;
@@ -155,16 +266,77 @@ export async function updateUserProfile(
     const photoURL = updates.photoURL.slice(0, 450000);
     const coverURL = updates.coverURL.slice(0, 450000);
 
-    await updateDoc(doc(db, 'users', uid), {
+    const payload: Record<string, unknown> = {
       displayName,
       bio,
       photoURL,
       coverURL,
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (updates.privacyMode) {
+      payload.privacyMode = updates.privacyMode;
+    }
+    if (updates.theme) {
+      payload.theme = updates.theme;
+    }
+    if (updates.language) {
+      payload.language = updates.language;
+    }
+
+    try {
+      await updateDoc(doc(db, 'users', uid), payload);
+    } catch (innerErr) {
+      const code = (innerErr as { code?: string })?.code || '';
+      if (code === 'not-found' && auth.currentUser && auth.currentUser.uid === uid) {
+        await ensureUserProfile(auth.currentUser, displayName, true, true);
+        await updateDoc(doc(db, 'users', uid), payload);
+      } else {
+        throw innerErr;
+      }
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
+}
+
+export async function updateUserPrivacyMode(
+  uid: string,
+  privacyMode: 'public' | 'friends'
+): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    try {
+      await updateDoc(doc(db, 'users', uid), {
+        privacyMode,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (innerErr) {
+      const code = (innerErr as { code?: string })?.code || '';
+      if (code === 'not-found' && auth.currentUser && auth.currentUser.uid === uid) {
+        await ensureUserProfile(auth.currentUser, undefined, true, true);
+        await updateDoc(doc(db, 'users', uid), {
+          privacyMode,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        throw innerErr;
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+function isPermissionDeniedError(error: unknown): boolean {
+  if (!error) return false;
+  const code = typeof (error as { code?: unknown }).code === 'string' ? (error as { code: string }).code : '';
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    code === 'permission-denied' ||
+    msg.includes('permission-denied') ||
+    msg.includes('PERMISSION_DENIED') ||
+    msg.includes('Missing or insufficient permissions')
+  );
 }
 
 export async function createPost(
@@ -173,122 +345,190 @@ export async function createPost(
   imageURL: string,
   options?: {
     imageFile?: File | null;
-    videoFile?: File | null;
+    videoURL?: string;
     videoThumbURL?: string;
-    onProgress?: (percent: number) => void;
+    isReel?: boolean;
   }
 ): Promise<void> {
   const path = 'posts';
-  const safeText = text.trim().slice(0, 2000);
-  const imageFile = options?.imageFile ?? null;
-  const videoFile = options?.videoFile ?? null;
-  const initialImage = imageURL.slice(0, 500000);
-
-  if (videoFile) {
-    validateVideoFile(videoFile);
-  } else if (imageFile) {
-    validateImageFile(imageFile);
+  const activeUser = auth.currentUser;
+  if (!activeUser || activeUser.uid !== author.uid) {
+    throw new Error('Access Denied: পোস্ট প্রকাশ করতে অনুগ্রহ করে আপনার অ্যাকাউন্টে লগইন করুন।');
   }
 
-  if (!safeText && !initialImage && !imageFile && !videoFile) {
-    throw new Error('পোস্ট করার জন্য কিছু লিখুন অথবা ছবি বা ভিডিও যুক্ত করুন।');
+  const safeText = text.trim().slice(0, 2000);
+  const imageFile = options?.imageFile ?? null;
+  let finalImageURL = imageURL.slice(0, 500000);
+  const finalVideoURL = (options?.videoURL || '').trim().slice(0, 2048);
+  const finalThumbURL = (options?.videoThumbURL || '').trim().slice(0, 150000);
+
+  if (finalVideoURL && !finalVideoURL.startsWith('https://')) {
+    throw new Error('ভিডিও লিংক অবশ্যই নিরাপদ https:// হতে হবে।');
+  }
+
+  if (imageFile) {
+    validateImageFile(imageFile);
+    const { dataUrl } = await compressImageToAssets(imageFile, 1080, 320000);
+    finalImageURL = dataUrl.slice(0, 500000);
+  }
+
+  if (!safeText && !finalImageURL && !finalVideoURL) {
+    throw new Error('পোস্ট করার জন্য কিছু লিখুন অথবা ছবি/ভিডিও যুক্ত করুন।');
   }
 
   const postRef = doc(collection(db, 'posts'));
-  let finalImageURL = initialImage;
-  let finalVideoURL = '';
-  let finalVideoThumbURL = (options?.videoThumbURL || '').slice(0, 140000);
-  let mediaType: 'text' | 'image' | 'video' = 'text';
-
-  if (videoFile) {
-    mediaType = 'video';
-    finalImageURL = '';
-    if (!finalVideoThumbURL) {
-      finalVideoThumbURL = (await generateVideoThumbnail(videoFile)).slice(0, 140000);
-    }
-    const ext = inferVideoExtension(videoFile);
-    finalVideoURL = await uploadMediaToStorage({
-      storagePath: `post_media/${author.uid}/${postRef.id}_video.${ext}`,
-      fileOrBlob: videoFile,
-      contentType: inferVideoContentType(videoFile),
-      onProgress: options?.onProgress,
-    });
-  } else if (imageFile) {
-    mediaType = 'image';
-    const { blob, dataUrl } = await compressImageToAssets(imageFile, 1280, 420000);
-    try {
-      finalImageURL = await uploadMediaToStorage({
-        storagePath: `post_media/${author.uid}/${postRef.id}_photo.jpg`,
-        fileOrBlob: blob,
-        contentType: 'image/jpeg',
-        onProgress: options?.onProgress,
-      });
-    } catch (storageErr) {
-      console.warn('Firebase Storage unavailable for post photo, using compressed fallback:', storageErr);
-      finalImageURL = dataUrl.slice(0, 500000);
-      options?.onProgress?.(100);
-    }
-  } else if (finalImageURL) {
-    mediaType = 'image';
-  }
+  const mediaType: 'text' | 'image' | 'video' = finalVideoURL
+    ? 'video'
+    : finalImageURL
+    ? 'image'
+    : 'text';
+  const hashtags = extractHashtags(safeText);
 
   try {
     await setDoc(postRef, {
-      authorId: author.uid,
+      authorId: activeUser.uid,
       authorName: clampStr(author.displayName, 60) || 'সদস্য',
       authorPhoto: author.photoURL.slice(0, 450000),
       text: safeText,
-      imageURL: finalImageURL,
+      hashtags,
+      imageURL: finalVideoURL ? '' : finalImageURL,
       ...(finalVideoURL
         ? {
             videoURL: finalVideoURL,
-            videoThumbURL: finalVideoThumbURL,
+            ...(finalThumbURL ? { videoThumbURL: finalThumbURL } : {}),
+            isReel: options?.isReel ?? true,
           }
         : {}),
       mediaType,
       visibility: 'public',
       likesCount: 0,
       commentsCount: 0,
+      sharesCount: 0,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    if (finalVideoURL) {
-      void deleteStorageUrlQuietly(finalVideoURL);
+    if (isPermissionDeniedError(error)) {
+      throw new Error('Access Denied: পোস্ট তৈরি করার অনুমতি পাওয়া যায়নি।');
     }
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updatePostText(postId: string, text: string): Promise<void> {
+  const safeText = text.trim().slice(0, 2000);
+  const path = `posts/${postId}`;
+  const activeUser = auth.currentUser;
+  if (!activeUser) {
+    throw new Error('Access Denied: পোস্ট এডিট করতে লগইন করুন।');
+  }
+
+  const postRef = doc(db, 'posts', postId);
+  try {
+    const snap = await getDoc(postRef);
+    if (!snap.exists()) {
+      throw new Error('পোস্টটি খুঁজে পাওয়া যায়নি।');
+    }
+    const creatorUid = snap.data()?.authorId;
+    if (typeof creatorUid !== 'string' || creatorUid !== activeUser.uid) {
+      throw new Error('Access Denied: আপনি অন্য ব্যবহারকারীর পোস্ট Edit করতে পারবেন না।');
+    }
+
+    await updateDoc(postRef, {
+      text: safeText,
+      hashtags: extractHashtags(safeText),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Access Denied:')) {
+      throw error;
+    }
+    if (isPermissionDeniedError(error)) {
+      throw new Error('Access Denied: এই পোস্টটি এডিট করার অনুমতি আপনার নেই।');
+    }
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
 export async function deletePost(postOrId: string | Post): Promise<void> {
   const postId = typeof postOrId === 'string' ? postOrId : postOrId.id;
   const path = `posts/${postId}`;
+  const activeUser = auth.currentUser;
+  if (!activeUser) {
+    throw new Error('Access Denied: পোস্ট Delete করতে লগইন করুন।');
+  }
+
+  const postRef = doc(db, 'posts', postId);
   try {
-    await deleteDoc(doc(db, 'posts', postId));
-    if (typeof postOrId !== 'string') {
-      void deleteStorageUrlQuietly(postOrId.videoURL);
-      void deleteStorageUrlQuietly(postOrId.imageURL);
+    const snap = await getDoc(postRef);
+    if (!snap.exists()) {
+      return;
     }
+    const creatorUid = snap.data()?.authorId;
+    if (typeof creatorUid !== 'string' || creatorUid !== activeUser.uid) {
+      const adminAllowed = await checkIsUserAdmin(activeUser);
+      if (!adminAllowed) {
+        throw new Error('Access Denied: অন্য ব্যবহারকারীর পোস্ট Delete করার অনুমতি আপনার নেই।');
+      }
+    }
+
+    await deleteDoc(postRef);
   } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Access Denied:')) {
+      throw error;
+    }
+    if (isPermissionDeniedError(error)) {
+      throw new Error('Access Denied: অন্য ব্যবহারকারীর পোস্ট Delete করার অনুমতি আপনার নেই।');
+    }
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
-export async function togglePostLike(
+export async function incrementPostShareCount(postId: string): Promise<void> {
+  if (isFirestoreBackgroundWritesPaused()) return;
+  try {
+    await updateDoc(doc(db, 'posts', postId), {
+      sharesCount: increment(1),
+    });
+  } catch {
+    // Non-blocking analytics counter
+  }
+}
+
+export async function setPostReaction(
   post: Post,
   currentUser: UserPublic,
-  currentlyLiked: boolean
+  _currentlyLikedHint: boolean,
+  reaction: ReactionType | null
 ): Promise<void> {
   const path = `posts/${post.id}/likes/${currentUser.uid}`;
   try {
-    const batch = writeBatch(db);
     const likeRef = doc(db, 'posts', post.id, 'likes', currentUser.uid);
     const postRef = doc(db, 'posts', post.id);
+    const likeSnap = await getDoc(likeRef);
+    const actuallyLiked = likeSnap.exists();
+    const batch = writeBatch(db);
 
-    if (currentlyLiked) {
-      batch.delete(likeRef);
+    if (reaction === null) {
+      if (actuallyLiked) {
+        batch.delete(likeRef);
+        const updatePayload: Record<string, unknown> = {
+          likesCount: increment(-1),
+        };
+        if (post.reactions && currentUser.uid in post.reactions) {
+          updatePayload[`reactions.${currentUser.uid}`] = deleteField();
+        }
+        batch.update(postRef, updatePayload);
+      } else if (post.reactions && currentUser.uid in post.reactions) {
+        batch.update(postRef, {
+          [`reactions.${currentUser.uid}`]: deleteField(),
+        });
+      } else {
+        return;
+      }
+    } else if (actuallyLiked) {
       batch.update(postRef, {
-        likesCount: increment(-1),
+        [`reactions.${currentUser.uid}`]: reaction,
       });
     } else {
       batch.set(likeRef, {
@@ -298,6 +538,7 @@ export async function togglePostLike(
       });
       batch.update(postRef, {
         likesCount: increment(1),
+        [`reactions.${currentUser.uid}`]: reaction,
       });
 
       if (post.authorId !== currentUser.uid) {
@@ -309,7 +550,7 @@ export async function togglePostLike(
           actorPhoto: currentUser.photoURL.slice(0, 450000),
           type: 'like',
           postId: post.id,
-          message: clampStr(`${currentUser.displayName} আপনার পোস্টে লাইক দিয়েছেন`, 200),
+          message: clampStr(`${currentUser.displayName} আপনার পোস্টে রিঅ্যাকশন দিয়েছেন`, 200),
           read: false,
           createdAt: serverTimestamp(),
         });
@@ -322,10 +563,19 @@ export async function togglePostLike(
   }
 }
 
+export async function togglePostLike(
+  post: Post,
+  currentUser: UserPublic,
+  currentlyLiked: boolean
+): Promise<void> {
+  return setPostReaction(post, currentUser, currentlyLiked, currentlyLiked ? null : 'like');
+}
+
 export async function addPostComment(
   post: Post,
   currentUser: UserPublic,
-  text: string
+  text: string,
+  replyTo?: { parentCommentId: string; replyToName: string }
 ): Promise<void> {
   const path = `posts/${post.id}/comments`;
   try {
@@ -344,6 +594,12 @@ export async function addPostComment(
       authorName: clampStr(currentUser.displayName, 60),
       authorPhoto: currentUser.photoURL.slice(0, 450000),
       text: safeText,
+      ...(replyTo?.parentCommentId
+        ? {
+            parentCommentId: clampStr(replyTo.parentCommentId, 128),
+            replyToName: clampStr(replyTo.replyToName, 60),
+          }
+        : {}),
       createdAt: serverTimestamp(),
     });
 
@@ -384,7 +640,206 @@ export async function deletePostComment(postId: string, commentId: string): Prom
     });
     await batch.commit();
   } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      throw new Error('Access Denied: অন্য ব্যবহারকারীর মন্তব্য Delete করার অনুমতি আপনার নেই।');
+    }
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// --- Saved / Bookmarked Posts ---
+
+export function subscribeSavedPostIds(
+  userId: string,
+  onData: (postIds: Set<string>) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const q = query(collection(db, 'users', userId, 'savedPosts'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(new Set(snap.docs.map((d) => d.id)));
+    },
+    (error) => {
+      reportFirestoreSubscriptionError(
+        error,
+        OperationType.LIST,
+        `users/${userId}/savedPosts`,
+        onError
+      );
+    }
+  );
+}
+
+export async function toggleSavePost(
+  userId: string,
+  postId: string,
+  currentlySaved: boolean
+): Promise<void> {
+  const path = `users/${userId}/savedPosts/${postId}`;
+  const ref = doc(db, 'users', userId, 'savedPosts', postId);
+  try {
+    if (currentlySaved) {
+      await deleteDoc(ref);
+    } else {
+      await setDoc(ref, {
+        postId,
+        savedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+// --- Creator Follow System ---
+
+export function subscribeFollows(
+  onData: (follows: FollowEdge[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const q = query(collection(db, 'follows'), where('isPublic', '==', true), limit(500));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<FollowEdge, 'id'>),
+      }));
+      onData(list);
+    },
+    (error) => {
+      reportFirestoreSubscriptionError(error, OperationType.LIST, 'follows', onError);
+    }
+  );
+}
+
+export async function toggleFollowCreator(
+  currentUser: UserPublic,
+  targetUser: UserPublic,
+  currentlyFollowing: boolean
+): Promise<void> {
+  if (!currentUser.uid || !targetUser.uid || currentUser.uid === targetUser.uid) return;
+  const followId = getFollowId(currentUser.uid, targetUser.uid);
+  const path = `follows/${followId}`;
+  try {
+    if (currentlyFollowing) {
+      await deleteDoc(doc(db, 'follows', followId));
+      return;
+    }
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'follows', followId), {
+      followerId: currentUser.uid,
+      followingId: targetUser.uid,
+      isPublic: true,
+      createdAt: serverTimestamp(),
+    });
+    const notifRef = doc(collection(db, 'notifications'));
+    batch.set(notifRef, {
+      recipientId: targetUser.uid,
+      actorId: currentUser.uid,
+      actorName: clampStr(currentUser.displayName, 60),
+      actorPhoto: currentUser.photoURL.slice(0, 450000),
+      type: 'follow',
+      postId: '',
+      message: clampStr(`${currentUser.displayName} আপনাকে ফলো করা শুরু করেছেন`, 200),
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+// --- Community Safety Reporting & Admin Moderation ---
+
+export async function submitSafetyReport(params: {
+  reporter: UserPublic;
+  targetType: 'post' | 'video' | 'user';
+  targetId: string;
+  targetAuthorId?: string;
+  reason: string;
+  details?: string;
+}): Promise<void> {
+  const reportRef = doc(collection(db, 'reports'));
+  const path = `reports/${reportRef.id}`;
+  const safeReason = clampStr(params.reason, 160);
+  if (!safeReason) {
+    throw new Error('রিপোর্টের কারণ নির্বাচন করুন।');
+  }
+  try {
+    await setDoc(reportRef, {
+      reporterId: params.reporter.uid,
+      reporterName: clampStr(params.reporter.displayName, 60) || 'সদস্য',
+      targetType: params.targetType,
+      targetId: clampStr(params.targetId, 128),
+      ...(params.targetAuthorId ? { targetAuthorId: clampStr(params.targetAuthorId, 128) } : {}),
+      reason: safeReason,
+      ...(params.details?.trim() ? { details: clampStr(params.details, 500) } : {}),
+      status: 'open',
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function checkIsUserAdmin(user: User | null | undefined): Promise<boolean> {
+  if (!user) return false;
+  if (isVerifiedPrimaryAdmin(user)) return true;
+  try {
+    const snap = await withTimeout(
+      getDoc(doc(db, 'admins', user.uid)),
+      3000,
+      'Admin status check timed out'
+    );
+    return snap.exists() && snap.data()?.role === 'admin';
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeAdminReports(
+  onData: (reports: SafetyReport[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const q = query(collection(db, 'reports'), orderBy('createdAt', 'desc'), limit(150));
+  const fallbackQ = query(collection(db, 'reports'), limit(150));
+  return subscribeWithOrderedFallback<SafetyReport>(
+    q,
+    fallbackQ,
+    'reports',
+    (snap) => {
+      const list = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<SafetyReport, 'id'>),
+      }));
+      list.sort((a, b) => {
+        const ta = a.createdAt?.toMillis?.() ?? Date.now();
+        const tb = b.createdAt?.toMillis?.() ?? Date.now();
+        return tb - ta;
+      });
+      onData(list);
+    },
+    onError
+  );
+}
+
+export async function updateSafetyReportStatus(
+  reportId: string,
+  status: 'resolved' | 'dismissed' | 'open',
+  adminUid: string
+): Promise<void> {
+  const path = `reports/${reportId}`;
+  try {
+    await updateDoc(doc(db, 'reports', reportId), {
+      status,
+      reviewedBy: adminUid,
+      reviewedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -487,10 +942,68 @@ export async function markAllNotificationsRead(items: NotificationItem[]): Promi
   }
 }
 
-// --- Real-time Subscriptions ---
+// --- Real-time Subscriptions (Index-safe ordered queries + non-throwing error reporting) ---
 
-export function subscribePublicUsers(onData: (users: UserPublic[]) => void): Unsubscribe {
-  const q = query(collection(db, 'users'), where('isPublic', '==', true), limit(100));
+function isMissingIndexError(error: unknown): boolean {
+  if (!error) return false;
+  const code =
+    typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : '';
+  const msg = error instanceof Error ? error.message : String(error);
+  return code === 'failed-precondition' || msg.includes('requires an index');
+}
+
+function subscribeWithOrderedFallback<T>(
+  orderedQuery: Query,
+  fallbackQuery: Query,
+  path: string,
+  handleSnapshot: (snap: { docs: Array<{ id: string; data: () => unknown }> }) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  let active = true;
+  let currentUnsub: Unsubscribe | null = null;
+  let usingFallback = false;
+
+  const attach = (targetQuery: Query) => {
+    currentUnsub = onSnapshot(
+      targetQuery,
+      (snap) => {
+        if (!active) return;
+        handleSnapshot(snap as unknown as { docs: Array<{ id: string; data: () => unknown }> });
+      },
+      (error) => {
+        if (!active) return;
+        if (!usingFallback && isMissingIndexError(error)) {
+          usingFallback = true;
+          if (currentUnsub) {
+            currentUnsub();
+            currentUnsub = null;
+          }
+          attach(fallbackQuery);
+          return;
+        }
+        reportFirestoreSubscriptionError(error, OperationType.LIST, path, onError);
+      }
+    );
+  };
+
+  attach(orderedQuery);
+
+  return () => {
+    active = false;
+    if (currentUnsub) {
+      currentUnsub();
+      currentUnsub = null;
+    }
+  };
+}
+
+export function subscribePublicUsers(
+  onData: (users: UserPublic[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const q = query(collection(db, 'users'), where('isPublic', '==', true), limit(250));
   return onSnapshot(
     q,
     (snap) => {
@@ -507,6 +1020,9 @@ export function subscribePublicUsers(onData: (users: UserPublic[]) => void): Uns
             photoURL: typeof raw.photoURL === 'string' ? raw.photoURL : '',
             coverURL: typeof raw.coverURL === 'string' ? raw.coverURL : '',
             isPublic: Boolean(raw.isPublic),
+            privacyMode: raw.privacyMode === 'friends' ? 'friends' : 'public',
+            theme: raw.theme === 'dark' ? 'dark' : 'light',
+            language: raw.language === 'en' ? 'en' : 'bn',
             isOnline: Boolean(raw.isOnline),
             lastSeen: raw.lastSeen,
             createdAt: raw.createdAt,
@@ -518,15 +1034,31 @@ export function subscribePublicUsers(onData: (users: UserPublic[]) => void): Uns
       onData(list);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'users');
+      reportFirestoreSubscriptionError(error, OperationType.LIST, 'users', onError);
     }
   );
 }
 
-export function subscribePosts(onData: (posts: Post[]) => void): Unsubscribe {
-  const q = query(collection(db, 'posts'), where('visibility', '==', 'public'), limit(80));
-  return onSnapshot(
-    q,
+export function subscribePosts(
+  onData: (posts: Post[]) => void,
+  maxItems = 40,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const orderedQ = query(
+    collection(db, 'posts'),
+    where('visibility', '==', 'public'),
+    orderBy('createdAt', 'desc'),
+    limit(maxItems)
+  );
+  const fallbackQ = query(
+    collection(db, 'posts'),
+    where('visibility', '==', 'public'),
+    limit(Math.max(maxItems, 120))
+  );
+  return subscribeWithOrderedFallback<Post>(
+    orderedQ,
+    fallbackQ,
+    'posts',
     (snap) => {
       const list = snap.docs.map((d) => ({
         id: d.id,
@@ -537,18 +1069,55 @@ export function subscribePosts(onData: (posts: Post[]) => void): Unsubscribe {
         const tb = b.createdAt?.toMillis?.() ?? Date.now();
         return tb - ta;
       });
-      onData(list);
+      onData(list.slice(0, maxItems));
     },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'posts');
-    }
+    onError
+  );
+}
+
+export function subscribeVideoPosts(
+  onData: (posts: Post[]) => void,
+  maxItems = 40,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const orderedQ = query(
+    collection(db, 'posts'),
+    where('visibility', '==', 'public'),
+    where('mediaType', '==', 'video'),
+    orderBy('createdAt', 'desc'),
+    limit(maxItems)
+  );
+  const fallbackQ = query(
+    collection(db, 'posts'),
+    where('visibility', '==', 'public'),
+    where('mediaType', '==', 'video'),
+    limit(Math.max(maxItems, 80))
+  );
+  return subscribeWithOrderedFallback<Post>(
+    orderedQ,
+    fallbackQ,
+    'posts(videos)',
+    (snap) => {
+      const list = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<Post, 'id'>),
+      }));
+      list.sort((a, b) => {
+        const ta = a.createdAt?.toMillis?.() ?? Date.now();
+        const tb = b.createdAt?.toMillis?.() ?? Date.now();
+        return tb - ta;
+      });
+      onData(list.slice(0, maxItems));
+    },
+    onError
   );
 }
 
 export function subscribePostLikeStatus(
   postId: string,
   userId: string,
-  onData: (liked: boolean) => void
+  onData: (liked: boolean) => void,
+  onError?: (err: Error) => void
 ): Unsubscribe {
   const likeRef = doc(db, 'posts', postId, 'likes', userId);
   return onSnapshot(
@@ -557,22 +1126,35 @@ export function subscribePostLikeStatus(
       onData(snap.exists());
     },
     (error) => {
-      handleFirestoreError(error, OperationType.GET, `posts/${postId}/likes/${userId}`);
+      reportFirestoreSubscriptionError(
+        error,
+        OperationType.GET,
+        `posts/${postId}/likes/${userId}`,
+        onError
+      );
     }
   );
 }
 
 export function subscribePostComments(
   postId: string,
-  onData: (comments: PostComment[]) => void
+  onData: (comments: PostComment[]) => void,
+  onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(
+  const orderedQ = query(
+    collection(db, 'posts', postId, 'comments'),
+    orderBy('createdAt', 'asc'),
+    limit(120)
+  );
+  const fallbackQ = query(
     collection(db, 'posts', postId, 'comments'),
     where('postId', '==', postId),
-    limit(100)
+    limit(120)
   );
-  return onSnapshot(
-    q,
+  return subscribeWithOrderedFallback<PostComment>(
+    orderedQ,
+    fallbackQ,
+    `posts/${postId}/comments`,
     (snap) => {
       const list = snap.docs.map((d) => ({
         id: d.id,
@@ -585,15 +1167,14 @@ export function subscribePostComments(
       });
       onData(list);
     },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, `posts/${postId}/comments`);
-    }
+    onError
   );
 }
 
 export function subscribeFriendships(
   userId: string,
-  onData: (friendships: Friendship[]) => void
+  onData: (friendships: Friendship[]) => void,
+  onError?: (err: Error) => void
 ): Unsubscribe {
   const q = query(collection(db, 'friendships'), where('users', 'array-contains', userId));
   return onSnapshot(
@@ -606,22 +1187,31 @@ export function subscribeFriendships(
       onData(list);
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'friendships');
+      reportFirestoreSubscriptionError(error, OperationType.LIST, 'friendships', onError);
     }
   );
 }
 
 export function subscribeNotifications(
   userId: string,
-  onData: (items: NotificationItem[]) => void
+  onData: (items: NotificationItem[]) => void,
+  onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(
+  const orderedQ = query(
     collection(db, 'notifications'),
     where('recipientId', '==', userId),
+    orderBy('createdAt', 'desc'),
     limit(60)
   );
-  return onSnapshot(
-    q,
+  const fallbackQ = query(
+    collection(db, 'notifications'),
+    where('recipientId', '==', userId),
+    limit(100)
+  );
+  return subscribeWithOrderedFallback<NotificationItem>(
+    orderedQ,
+    fallbackQ,
+    'notifications',
     (snap) => {
       const list = snap.docs.map((d) => ({
         id: d.id,
@@ -632,11 +1222,9 @@ export function subscribeNotifications(
         const tb = b.createdAt?.toMillis?.() ?? Date.now();
         return tb - ta;
       });
-      onData(list);
+      onData(list.slice(0, 60));
     },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'notifications');
-    }
+    onError
   );
 }
 
@@ -688,22 +1276,30 @@ export async function updateUserPresence(uid: string, isOnline: boolean): Promis
     });
   } catch (error) {
     noteFirestoreWriteResult(error);
-    // Non-blocking presence update; log quietly if offline or quota exhausted
     console.warn('Presence update skipped:', error);
   }
 }
 
 export function subscribeConversations(
   userId: string,
-  onData: (conversations: Conversation[]) => void
+  onData: (conversations: Conversation[]) => void,
+  onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(
+  const orderedQ = query(
+    collection(db, 'conversations'),
+    where('participants', 'array-contains', userId),
+    orderBy('lastMessageTime', 'desc'),
+    limit(80)
+  );
+  const fallbackQ = query(
     collection(db, 'conversations'),
     where('participants', 'array-contains', userId),
     limit(80)
   );
-  return onSnapshot(
-    q,
+  return subscribeWithOrderedFallback<Conversation>(
+    orderedQ,
+    fallbackQ,
+    'conversations',
     (snap) => {
       const list = snap.docs.map((d) => d.data() as Conversation);
       list.sort((a, b) => {
@@ -713,23 +1309,30 @@ export function subscribeConversations(
       });
       onData(list);
     },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'conversations');
-    }
+    onError
   );
 }
 
 export function subscribeUserMessages(
   userId: string,
-  onData: (messages: ChatMessage[]) => void
+  onData: (messages: ChatMessage[]) => void,
+  onError?: (err: Error) => void
 ): Unsubscribe {
-  const q = query(
+  const orderedQ = query(
     collection(db, 'messages'),
     where('participants', 'array-contains', userId),
-    limit(500)
+    orderBy('createdAt', 'desc'),
+    limit(250)
   );
-  return onSnapshot(
-    q,
+  const fallbackQ = query(
+    collection(db, 'messages'),
+    where('participants', 'array-contains', userId),
+    limit(400)
+  );
+  return subscribeWithOrderedFallback<ChatMessage>(
+    orderedQ,
+    fallbackQ,
+    'messages',
     (snap) => {
       const list = snap.docs.map((d) => d.data() as ChatMessage);
       list.sort((a, b) => {
@@ -739,14 +1342,64 @@ export function subscribeUserMessages(
       });
       onData(list);
     },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'messages');
-    }
+    onError
+  );
+}
+
+export function subscribeConversationMessages(
+  conversationId: string,
+  currentUserId: string,
+  onData: (messages: ChatMessage[]) => void,
+  maxItems = 150,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const orderedQ = query(
+    collection(db, 'messages'),
+    where('participants', 'array-contains', currentUserId),
+    where('conversationId', '==', conversationId),
+    orderBy('createdAt', 'desc'),
+    limit(maxItems)
+  );
+  const fallbackQ = query(
+    collection(db, 'messages'),
+    where('participants', 'array-contains', currentUserId),
+    where('conversationId', '==', conversationId),
+    limit(maxItems)
+  );
+  return subscribeWithOrderedFallback<ChatMessage>(
+    orderedQ,
+    fallbackQ,
+    `messages/${conversationId}`,
+    (snap) => {
+      const list = snap.docs.map((d) => d.data() as ChatMessage);
+      list.sort((a, b) => {
+        const ta = a.createdAt?.toMillis?.() ?? Date.now();
+        const tb = b.createdAt?.toMillis?.() ?? Date.now();
+        return ta - tb;
+      });
+      onData(list);
+    },
+    onError
   );
 }
 
 const inFlightConversations = new Map<string, Promise<Conversation>>();
 const inFlightReadKeys = new Set<string>();
+const inFlightDeliveredIds = new Set<string>();
+const lastTypingSentAt = new Map<string, number>();
+
+export function buildMessagePreview(msg: Partial<ChatMessage>): string {
+  if (msg.deletedForEveryone) {
+    return '🚫 একটি মেসেজ মুছে ফেলা হয়েছে';
+  }
+  const text = (msg.text || '').trim();
+  if (text) return clampStr(text, 200);
+  if (msg.videoURL) return '🎬 ভিডিও পাঠিয়েছেন';
+  if (msg.imageURL) return '📷 ছবি পাঠিয়েছেন';
+  if (msg.audioURL) return '🎤 ভয়েস মেসেজ পাঠিয়েছেন';
+  if (msg.fileURL) return clampStr(`📎 ${msg.fileName || 'ডকুমেন্ট'}`, 200);
+  return '';
+}
 
 export async function openOrCreateConversation(
   currentUserId: string,
@@ -779,6 +1432,7 @@ export async function openOrCreateConversation(
 
     const emptyConversation: Conversation = {
       conversationId: pairId,
+      type: 'direct',
       participants: users,
       lastMessage: '',
       lastMessageSenderId: '',
@@ -794,6 +1448,7 @@ export async function openOrCreateConversation(
 
     const payload = {
       conversationId: pairId,
+      type: 'direct' as const,
       participants: users,
       lastMessage: '',
       lastMessageSenderId: '',
@@ -814,7 +1469,7 @@ export async function openOrCreateConversation(
           return retrySnap.data() as Conversation;
         }
       } catch {
-        // Ignore fallback probe error and report the original CREATE failure
+        // Ignore fallback probe error
       }
       handleFirestoreError(error, OperationType.CREATE, path);
     }
@@ -830,78 +1485,288 @@ export async function openOrCreateConversation(
   }
 }
 
+export async function createGroupConversation(params: {
+  creator: UserPublic;
+  groupName: string;
+  memberIds: string[];
+  groupPhoto?: string;
+}): Promise<Conversation> {
+  const { creator, groupName, memberIds, groupPhoto } = params;
+  const safeName = clampStr(groupName, 60);
+  if (!safeName) {
+    throw new Error('গ্রুপের একটি নাম লিখুন।');
+  }
+  const uniqueMembers = Array.from(
+    new Set([creator.uid, ...memberIds.filter((id) => Boolean(id))])
+  ).slice(0, 30);
+  if (uniqueMembers.length < 2) {
+    throw new Error('গ্রুপ তৈরি করতে অন্তত ১ জন বন্ধু নির্বাচন করুন।');
+  }
+
+  const rawId = doc(collection(db, 'conversations')).id;
+  const groupId = `grp_${rawId}`;
+  const unreadCounts: Record<string, number> = {};
+  for (const uid of uniqueMembers) {
+    unreadCounts[uid] = 0;
+  }
+  const introMessage = clampStr(`${creator.displayName} গ্রুপ তৈরি করেছেন`, 200);
+  const safePhoto = (groupPhoto || '').slice(0, 450000);
+
+  const payload = {
+    conversationId: groupId,
+    type: 'group' as const,
+    participants: uniqueMembers,
+    groupName: safeName,
+    ...(safePhoto ? { groupPhoto: safePhoto } : {}),
+    createdBy: creator.uid,
+    adminIds: [creator.uid],
+    lastMessage: introMessage,
+    lastMessageSenderId: creator.uid,
+    lastMessageTime: serverTimestamp(),
+    unreadCounts,
+    createdAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'conversations', groupId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `conversations/${groupId}`);
+  }
+
+  return {
+    conversationId: groupId,
+    type: 'group',
+    participants: uniqueMembers,
+    groupName: safeName,
+    ...(safePhoto ? { groupPhoto: safePhoto } : {}),
+    createdBy: creator.uid,
+    adminIds: [creator.uid],
+    lastMessage: introMessage,
+    lastMessageSenderId: creator.uid,
+    unreadCounts,
+  };
+}
+
+export async function updateGroupConversation(params: {
+  conversation: Conversation;
+  currentUserId: string;
+  groupName?: string;
+  groupPhoto?: string;
+  memberIds?: string[];
+  adminIds?: string[];
+  systemNotice?: string;
+}): Promise<void> {
+  const { conversation, currentUserId } = params;
+  if (conversation.type !== 'group') {
+    throw new Error('এটি গ্রুপ চ্যাট নয়।');
+  }
+  const existingAdmins = conversation.adminIds || [];
+  if (!existingAdmins.includes(currentUserId)) {
+    throw new Error('শুধুমাত্র গ্রুপ অ্যাডমিন গ্রুপের তথ্য পরিবর্তন করতে পারবেন।');
+  }
+
+  const nextName = clampStr(params.groupName ?? conversation.groupName ?? 'গ্রুপ চ্যাট', 60);
+  if (!nextName) {
+    throw new Error('গ্রুপের নাম খালি রাখা যাবে না।');
+  }
+  const nextMembers = params.memberIds
+    ? Array.from(new Set(params.memberIds.filter(Boolean))).slice(0, 30)
+    : conversation.participants;
+  if (nextMembers.length < 2) {
+    throw new Error('গ্রুপে অন্তত ২ জন সদস্য থাকতে হবে।');
+  }
+  const requestedAdmins = (params.adminIds ?? existingAdmins).filter((id) =>
+    nextMembers.includes(id)
+  );
+  const nextAdmins = requestedAdmins.length > 0 ? requestedAdmins : [nextMembers[0]];
+  const nextUnread: Record<string, number> = {};
+  for (const uid of nextMembers) {
+    nextUnread[uid] = conversation.unreadCounts?.[uid] ?? 0;
+  }
+
+  const updates: Record<string, unknown> = {
+    groupName: nextName,
+    participants: nextMembers,
+    adminIds: nextAdmins,
+    unreadCounts: nextUnread,
+  };
+  if (params.groupPhoto !== undefined) {
+    updates.groupPhoto = params.groupPhoto.slice(0, 450000);
+  }
+  if (params.systemNotice) {
+    updates.lastMessage = clampStr(params.systemNotice, 200);
+    updates.lastMessageSenderId = currentUserId;
+    updates.lastMessageTime = serverTimestamp();
+  }
+
+  try {
+    await updateDoc(doc(db, 'conversations', conversation.conversationId), updates);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `conversations/${conversation.conversationId}`);
+  }
+}
+
+export async function leaveGroupConversation(
+  conversation: Conversation,
+  currentUser: UserPublic
+): Promise<void> {
+  if (conversation.type !== 'group') return;
+  const remaining = conversation.participants.filter((id) => id !== currentUser.uid);
+  if (remaining.length < 2) {
+    throw new Error('গ্রুপে অন্তত ২ জন সদস্য থাকা আবশ্যক।');
+  }
+  const currentAdmins = conversation.adminIds || [];
+  let nextAdmins = currentAdmins.filter((id) => id !== currentUser.uid);
+  if (nextAdmins.length === 0) {
+    if (!currentAdmins.includes(currentUser.uid)) {
+      throw new Error('গ্রুপ ছেড়ে যেতে অন্তত একজন অ্যাডমিন থাকা প্রয়োজন।');
+    }
+    nextAdmins = [remaining[0]];
+  }
+  const nextUnread: Record<string, number> = {};
+  for (const uid of remaining) {
+    nextUnread[uid] = conversation.unreadCounts?.[uid] ?? 0;
+  }
+
+  try {
+    await updateDoc(doc(db, 'conversations', conversation.conversationId), {
+      participants: remaining,
+      adminIds: nextAdmins,
+      unreadCounts: nextUnread,
+      lastMessage: clampStr(`${currentUser.displayName} গ্রুপ ছেড়েছেন`, 200),
+      lastMessageSenderId: currentUser.uid,
+      lastMessageTime: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `conversations/${conversation.conversationId}`);
+  }
+}
+
 export async function sendChatMessage(params: {
   currentUserId: string;
-  friendId: string;
+  friendId?: string;
+  conversationId?: string;
   senderName?: string;
   senderPhoto?: string;
   existingConversation?: Conversation;
   text: string;
   imageFile?: File | null;
-  videoFile?: File | null;
+  imageDataURL?: string;
+  videoURL?: string;
   videoThumbURL?: string;
+  audioURL?: string;
+  audioDuration?: number;
+  mediaType?: MediaType;
+  replyTo?: ReplyPreview;
+  forwardedFrom?: string;
+  forwardedMedia?: {
+    imageURL?: string;
+    videoURL?: string;
+    videoThumbURL?: string;
+    audioURL?: string;
+    audioDuration?: number;
+    fileURL?: string;
+    fileName?: string;
+    fileSize?: number;
+    fileMime?: string;
+    mediaType?: MediaType;
+  };
   messageId?: string;
   onProgress?: (percent: number) => void;
 }): Promise<void> {
   const {
     currentUserId,
     friendId,
+    conversationId: explicitConvId,
     senderName,
     senderPhoto,
     existingConversation,
     text,
     imageFile,
-    videoFile,
+    imageDataURL,
+    videoURL,
     videoThumbURL,
+    audioURL,
+    audioDuration,
+    mediaType: explicitMediaType,
+    replyTo,
+    forwardedFrom,
+    forwardedMedia,
     messageId,
     onProgress,
   } = params;
-  const { pairId, users } = getPairId(currentUserId, friendId);
-  const path = `messages`;
 
+  const isGroup =
+    existingConversation?.type === 'group' ||
+    Boolean(explicitConvId && explicitConvId.startsWith('grp_'));
+
+  let targetConvId = explicitConvId || existingConversation?.conversationId || '';
+  let participants: string[] = existingConversation?.participants || [];
+
+  if (!isGroup) {
+    const resolvedFriendId =
+      friendId || participants.find((id) => id !== currentUserId) || '';
+    if (!resolvedFriendId) {
+      throw new Error('অবৈধ চ্যাট প্রাপক।');
+    }
+    const pair = getPairId(currentUserId, resolvedFriendId);
+    targetConvId = pair.pairId;
+    participants = pair.users;
+  }
+
+  if (!targetConvId || participants.length < 2) {
+    throw new Error('কথোপকথন খুঁজে পাওয়া যায়নি।');
+  }
+
+  if (!isGroup && existingConversation?.blockedBy) {
+    const blocked = Object.values(existingConversation.blockedBy).some(Boolean);
+    if (blocked) {
+      throw new Error('ব্লক করা অবস্থায় মেসেজ পাঠানো যাবে না।');
+    }
+  }
+
+  const path = `messages`;
   const safeText = text.trim().slice(0, 2000);
-  if (videoFile) {
-    validateVideoFile(videoFile);
-  } else if (imageFile) {
+  if (imageFile) {
     validateImageFile(imageFile);
   }
-  if (!safeText && !imageFile && !videoFile) {
-    throw new Error('মেসেজ, ছবি অথবা ভিডিও দিন।');
+
+  const finalVideoURL = (videoURL || forwardedMedia?.videoURL || '').trim().slice(0, 2048);
+  const finalVideoThumbURL = (videoThumbURL || forwardedMedia?.videoThumbURL || '').slice(0, 140000);
+  const finalAudioURL = (audioURL || forwardedMedia?.audioURL || '').trim().slice(0, 2048);
+  const finalAudioDuration = audioDuration ?? forwardedMedia?.audioDuration;
+  const finalFileURL = forwardedMedia?.fileURL || '';
+  const finalFileName = forwardedMedia?.fileName || '';
+  const finalFileSize = forwardedMedia?.fileSize;
+  const finalFileMime = forwardedMedia?.fileMime || '';
+
+  const hasHostedOrForwardedMedia = Boolean(
+    finalVideoURL || finalAudioURL || finalFileURL || forwardedMedia?.imageURL
+  );
+
+  if (!safeText && !imageFile && !imageDataURL && !hasHostedOrForwardedMedia) {
+    throw new Error('মেসেজ বা মিডিয়া দিন।');
   }
 
   const msgRef = messageId ? doc(db, 'messages', messageId) : doc(collection(db, 'messages'));
-  let finalImageURL = '';
-  let finalVideoURL = '';
-  let finalVideoThumbURL = (videoThumbURL || '').slice(0, 140000);
-  let mediaType: 'text' | 'image' | 'video' = 'text';
+  let finalImageURL = imageDataURL ? imageDataURL.slice(0, 500000) : forwardedMedia?.imageURL || '';
+  let mediaType: MediaType =
+    explicitMediaType ||
+    forwardedMedia?.mediaType ||
+    (finalVideoURL
+      ? 'video'
+      : finalAudioURL
+      ? 'audio'
+      : finalImageURL
+      ? 'image'
+      : 'text');
 
-  if (videoFile) {
-    mediaType = 'video';
-    if (!finalVideoThumbURL) {
-      finalVideoThumbURL = (await generateVideoThumbnail(videoFile)).slice(0, 140000);
-    }
-    const ext = inferVideoExtension(videoFile);
-    finalVideoURL = await uploadMediaToStorage({
-      storagePath: `chat_media/${pairId}/${currentUserId}/${msgRef.id}.${ext}`,
-      fileOrBlob: videoFile,
-      contentType: inferVideoContentType(videoFile),
-      onProgress,
-    });
-  } else if (imageFile) {
+  if (imageFile) {
     mediaType = 'image';
-    const { blob, dataUrl } = await compressImageToAssets(imageFile, 1080, 320000);
-    try {
-      finalImageURL = await uploadMediaToStorage({
-        storagePath: `chat_media/${pairId}/${currentUserId}/${msgRef.id}.jpg`,
-        fileOrBlob: blob,
-        contentType: 'image/jpeg',
-        onProgress,
-      });
-    } catch (storageErr) {
-      console.warn('Firebase Storage unavailable for chat photo, using compressed image fallback:', storageErr);
-      finalImageURL = dataUrl.slice(0, 500000);
-      onProgress?.(100);
-    }
+    onProgress?.(35);
+    const { dataUrl } = await compressImageToAssets(imageFile, 1080, 300000);
+    finalImageURL = dataUrl.slice(0, 500000);
+    onProgress?.(100);
   }
 
   try {
@@ -911,58 +1776,141 @@ export async function sendChatMessage(params: {
           ? '🎬 ভিডিও পাঠিয়েছেন'
           : finalImageURL
           ? '📷 ছবি পাঠিয়েছেন'
+          : finalAudioURL
+          ? '🎤 ভয়েস মেসেজ পাঠিয়েছেন'
+          : finalFileURL
+          ? `📎 ${finalFileName || 'ডকুমেন্ট'}`
           : ''),
       200
     );
 
-    const convRef = doc(db, 'conversations', pairId);
-    if (!existingConversation) {
-      await openOrCreateConversation(currentUserId, friendId);
+    const convRef = doc(db, 'conversations', targetConvId);
+    if (!existingConversation && !isGroup) {
+      const otherUid = participants.find((id) => id !== currentUserId) || '';
+      if (otherUid) {
+        await openOrCreateConversation(currentUserId, otherUid);
+      }
     }
 
-    const batch = writeBatch(db);
-    batch.update(convRef, {
+    const convUpdates: Record<string, unknown> = {
       lastMessage: preview,
       lastMessageSenderId: currentUserId,
       lastMessageTime: serverTimestamp(),
       [`unreadCounts.${currentUserId}`]: 0,
-      [`unreadCounts.${friendId}`]: increment(1),
-    });
+    };
+    const receiverIds: string[] = [];
+    for (const uid of participants) {
+      if (uid !== currentUserId) {
+        convUpdates[`unreadCounts.${uid}`] = increment(1);
+        if (!existingConversation?.mutedBy?.[uid]) {
+          receiverIds.push(uid);
+        }
+      }
+    }
+
+    const batch = writeBatch(db);
+    batch.update(convRef, convUpdates);
+
+    const cleanReply: ReplyPreview | undefined = replyTo
+      ? {
+          messageId: replyTo.messageId,
+          senderId: replyTo.senderId,
+          senderName: clampStr(replyTo.senderName, 60) || 'সদস্য',
+          preview: clampStr(replyTo.preview, 200) || 'মেসেজ',
+          ...(replyTo.mediaType ? { mediaType: replyTo.mediaType } : {}),
+        }
+      : undefined;
 
     batch.set(msgRef, {
       messageId: msgRef.id,
-      conversationId: pairId,
-      participants: users,
+      conversationId: targetConvId,
+      participants,
       senderId: currentUserId,
       text: safeText,
-      imageURL: finalImageURL,
+      imageURL: finalVideoURL || finalAudioURL ? '' : finalImageURL,
       ...(finalVideoURL
         ? {
             videoURL: finalVideoURL,
             videoThumbURL: finalVideoThumbURL,
           }
         : {}),
+      ...(finalAudioURL
+        ? {
+            audioURL: finalAudioURL,
+            ...(finalAudioDuration !== undefined ? { audioDuration: finalAudioDuration } : {}),
+          }
+        : {}),
+      ...(finalFileURL
+        ? {
+            fileURL: finalFileURL,
+            fileName: finalFileName,
+            ...(finalFileSize !== undefined ? { fileSize: finalFileSize } : {}),
+            ...(finalFileMime ? { fileMime: finalFileMime } : {}),
+          }
+        : {}),
       mediaType,
+      ...(cleanReply ? { replyTo: cleanReply } : {}),
+      ...(forwardedFrom ? { forwardedFrom: clampStr(forwardedFrom, 60) } : {}),
+      deliveredTo: { [currentUserId]: true },
+      readBy: { [currentUserId]: true },
       createdAt: serverTimestamp(),
       isRead: false,
     });
 
     await batch.commit();
 
-    void notifyNewChatMessage({
-      messageId: msgRef.id,
-      conversationId: pairId,
-      senderId: currentUserId,
-      receiverId: friendId,
-      senderName,
-      senderPhoto,
-      preview,
-    });
-  } catch (error) {
-    if (finalVideoURL) {
-      void deleteStorageUrlQuietly(finalVideoURL);
+    if (receiverIds.length > 0) {
+      void notifyNewChatMessage({
+        messageId: msgRef.id,
+        conversationId: targetConvId,
+        senderId: currentUserId,
+        receiverId: receiverIds[0],
+        receiverIds: isGroup ? receiverIds : undefined,
+        groupName: isGroup ? existingConversation?.groupName : undefined,
+        senderName,
+        senderPhoto,
+        preview,
+      });
     }
+  } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function markMessagesDelivered(
+  currentUserId: string,
+  incomingMessages: ChatMessage[]
+): Promise<void> {
+  if (!currentUserId || isFirestoreBackgroundWritesPaused()) return;
+  const pending = incomingMessages
+    .filter(
+      (m) =>
+        m.senderId !== currentUserId &&
+        !m.isRead &&
+        !m.deliveredTo?.[currentUserId] &&
+        !inFlightDeliveredIds.has(`${currentUserId}:${m.messageId}`)
+    )
+    .slice(0, 30);
+
+  if (pending.length === 0) return;
+  for (const m of pending) {
+    inFlightDeliveredIds.add(`${currentUserId}:${m.messageId}`);
+  }
+
+  try {
+    const batch = writeBatch(db);
+    for (const m of pending) {
+      batch.update(doc(db, 'messages', m.messageId), {
+        [`deliveredTo.${currentUserId}`]: true,
+      });
+    }
+    await batch.commit();
+  } catch (error) {
+    noteFirestoreWriteResult(error);
+  } finally {
+    for (const m of pending) {
+      inFlightDeliveredIds.delete(`${currentUserId}:${m.messageId}`);
+    }
   }
 }
 
@@ -972,7 +1920,11 @@ export async function markConversationRead(
   unreadIncomingMessages: ChatMessage[]
 ): Promise<void> {
   const unreadMsgs = unreadIncomingMessages
-    .filter((m) => !m.isRead && m.senderId !== currentUserId)
+    .filter(
+      (m) =>
+        m.senderId !== currentUserId &&
+        (!m.isRead || !m.readBy?.[currentUserId])
+    )
     .slice(0, 100);
   const hasUnreadCount = (conversation?.unreadCounts?.[currentUserId] ?? 0) > 0;
 
@@ -987,7 +1939,11 @@ export async function markConversationRead(
   try {
     const batch = writeBatch(db);
     for (const msg of unreadMsgs) {
-      batch.update(doc(db, 'messages', msg.messageId), { isRead: true });
+      batch.update(doc(db, 'messages', msg.messageId), {
+        isRead: true,
+        [`readBy.${currentUserId}`]: true,
+        [`deliveredTo.${currentUserId}`]: true,
+      });
     }
     if (conversation && hasUnreadCount) {
       batch.update(doc(db, 'conversations', conversation.conversationId), {
@@ -1002,7 +1958,77 @@ export async function markConversationRead(
   }
 }
 
-export async function deleteChatMessage(
+export async function editChatMessage(
+  message: ChatMessage,
+  newText: string,
+  conversation: Conversation | undefined,
+  isLatestMessage: boolean
+): Promise<void> {
+  const safeText = newText.trim().slice(0, 2000);
+  if (!safeText) {
+    throw new Error('মেসেজ খালি রাখা যাবে না।');
+  }
+  const path = `messages/${message.messageId}`;
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'messages', message.messageId), {
+      text: safeText,
+      isEdited: true,
+      editedAt: serverTimestamp(),
+    });
+    if (
+      isLatestMessage &&
+      conversation &&
+      conversation.lastMessageSenderId === message.senderId
+    ) {
+      batch.update(doc(db, 'conversations', conversation.conversationId), {
+        lastMessage: clampStr(safeText, 200),
+        lastMessageSenderId: message.senderId,
+      });
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleMessageReaction(
+  message: ChatMessage,
+  currentUserId: string,
+  emoji: string
+): Promise<void> {
+  const path = `messages/${message.messageId}`;
+  const current = message.reactions || {};
+  const nextReactions: Record<string, string> = { ...current };
+  if (nextReactions[currentUserId] === emoji) {
+    delete nextReactions[currentUserId];
+  } else {
+    nextReactions[currentUserId] = emoji.slice(0, 16);
+  }
+  try {
+    await updateDoc(doc(db, 'messages', message.messageId), {
+      reactions: nextReactions,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteMessageForMe(
+  message: ChatMessage,
+  currentUserId: string
+): Promise<void> {
+  const path = `messages/${message.messageId}`;
+  try {
+    await updateDoc(doc(db, 'messages', message.messageId), {
+      [`deletedFor.${currentUserId}`]: true,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteMessageForEveryone(
   message: ChatMessage,
   conversation: Conversation | undefined,
   remainingConversationMessages: ChatMessage[]
@@ -1010,38 +2036,256 @@ export async function deleteChatMessage(
   const path = `messages/${message.messageId}`;
   try {
     const batch = writeBatch(db);
-    batch.delete(doc(db, 'messages', message.messageId));
+    batch.update(doc(db, 'messages', message.messageId), {
+      deletedForEveryone: true,
+      text: '',
+      imageURL: '',
+      videoURL: '',
+      videoThumbURL: '',
+      audioURL: '',
+      fileURL: '',
+      fileName: '',
+      mediaType: 'text',
+      reactions: {},
+    });
 
-    if (conversation) {
-      const latestRemaining = remainingConversationMessages[remainingConversationMessages.length - 1];
-      if (!latestRemaining) {
-        if (conversation.lastMessageSenderId === message.senderId) {
-          batch.update(doc(db, 'conversations', conversation.conversationId), {
-            lastMessage: '',
-            lastMessageSenderId: '',
-          });
-        }
-      } else if (conversation.lastMessageSenderId === message.senderId) {
-        const nextPreview = clampStr(
-          latestRemaining.text ||
-            (latestRemaining.videoURL
-              ? '🎬 ভিডিও পাঠিয়েছেন'
-              : latestRemaining.imageURL
-              ? '📷 ছবি পাঠিয়েছেন'
-              : ''),
-          200
-        );
+    if (conversation && conversation.lastMessageSenderId === message.senderId) {
+      const latestRemaining =
+        remainingConversationMessages[remainingConversationMessages.length - 1];
+      const isLatestTarget =
+        !latestRemaining ||
+        (latestRemaining.createdAt?.toMillis?.() ?? 0) <=
+          (message.createdAt?.toMillis?.() ?? Date.now());
+      if (isLatestTarget) {
         batch.update(doc(db, 'conversations', conversation.conversationId), {
-          lastMessage: nextPreview,
-          lastMessageSenderId: latestRemaining.senderId,
+          lastMessage: '🚫 একটি মেসেজ মুছে ফেলা হয়েছে',
+          lastMessageSenderId: message.senderId,
         });
       }
     }
 
     await batch.commit();
-    void deleteStorageUrlQuietly(message.videoURL);
-    void deleteStorageUrlQuietly(message.imageURL);
   } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
+}
+
+export async function deleteChatMessage(
+  message: ChatMessage,
+  conversation: Conversation | undefined,
+  remainingConversationMessages: ChatMessage[]
+): Promise<void> {
+  return deleteMessageForEveryone(message, conversation, remainingConversationMessages);
+}
+
+export async function togglePinMessage(
+  conversationId: string,
+  message: ChatMessage | null,
+  currentUserId: string
+): Promise<void> {
+  const path = `conversations/${conversationId}`;
+  try {
+    if (message) {
+      await updateDoc(doc(db, 'conversations', conversationId), {
+        pinnedMessageId: message.messageId,
+        pinnedMessagePreview: clampStr(buildMessagePreview(message) || 'পিন করা মেসেজ', 200),
+        pinnedBy: currentUserId,
+      });
+    } else {
+      await updateDoc(doc(db, 'conversations', conversationId), {
+        pinnedMessageId: '',
+        pinnedMessagePreview: '',
+        pinnedBy: '',
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleConversationMute(
+  conversationId: string,
+  currentUserId: string,
+  muted: boolean
+): Promise<void> {
+  const path = `conversations/${conversationId}`;
+  try {
+    await updateDoc(doc(db, 'conversations', conversationId), {
+      [`mutedBy.${currentUserId}`]: muted,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleConversationArchive(
+  conversationId: string,
+  currentUserId: string,
+  archived: boolean
+): Promise<void> {
+  const path = `conversations/${conversationId}`;
+  try {
+    await updateDoc(doc(db, 'conversations', conversationId), {
+      [`archivedBy.${currentUserId}`]: archived,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleBlockUserInConversation(
+  currentUserId: string,
+  friendId: string,
+  existingConversation: Conversation | undefined,
+  block: boolean
+): Promise<void> {
+  const { pairId, users } = getPairId(currentUserId, friendId);
+  const convId = existingConversation?.conversationId || pairId;
+  const path = `conversations/${convId}`;
+  try {
+    if (existingConversation) {
+      await updateDoc(doc(db, 'conversations', convId), {
+        [`blockedBy.${currentUserId}`]: block,
+      });
+    } else if (block) {
+      await setDoc(doc(db, 'conversations', convId), {
+        conversationId: convId,
+        type: 'direct',
+        participants: users,
+        lastMessage: '',
+        lastMessageSenderId: '',
+        lastMessageTime: serverTimestamp(),
+        unreadCounts: {
+          [users[0]]: 0,
+          [users[1]]: 0,
+        },
+        blockedBy: { [currentUserId]: true },
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+let rtdbTypingUnavailable = false;
+const activeDisconnectRefs = new Set<string>();
+
+export async function setTypingStatus(
+  conversationId: string,
+  currentUserId: string,
+  isTyping: boolean,
+  participantIds?: string[]
+): Promise<void> {
+  if (!conversationId || !currentUserId) return;
+  if (participantIds && participantIds.length > 0 && !participantIds.includes(currentUserId)) {
+    return;
+  }
+
+  const key = `${conversationId}:${currentUserId}`;
+  const now = Date.now();
+  const prevAt = lastTypingSentAt.get(key) ?? 0;
+  if (isTyping && now - prevAt < 1800) return;
+  lastTypingSentAt.set(key, isTyping ? now : 0);
+
+  if (rtdb && !rtdbTypingUnavailable) {
+    try {
+      const nodeRef = rtdbRef(rtdb, `typing/${conversationId}/${currentUserId}`);
+      if (isTyping) {
+        if (!activeDisconnectRefs.has(key)) {
+          activeDisconnectRefs.add(key);
+          void onDisconnect(nodeRef).remove().catch(() => {});
+          if (conversationId.startsWith('grp_')) {
+            void rtdbSet(
+              rtdbRef(rtdb, `conversationMembers/${conversationId}/${currentUserId}`),
+              true
+            ).catch(() => {});
+          }
+        }
+        await rtdbSet(nodeRef, { isTyping: true, updatedAt: now });
+      } else {
+        activeDisconnectRefs.delete(key);
+        await rtdbRemove(nodeRef);
+      }
+      return;
+    } catch {
+      rtdbTypingUnavailable = true;
+    }
+  }
+
+  if (isFirestoreBackgroundWritesPaused()) return;
+  try {
+    await updateDoc(doc(db, 'conversations', conversationId), {
+      [`typingBy.${currentUserId}`]: isTyping ? now : 0,
+    });
+  } catch (error) {
+    noteFirestoreWriteResult(error);
+  }
+}
+
+export function subscribeConversationTyping(
+  conversationId: string,
+  currentUserId: string,
+  participantIds: string[],
+  onTypingUids: (uids: string[]) => void
+): Unsubscribe {
+  if (!rtdb || rtdbTypingUnavailable || !conversationId || !currentUserId) {
+    onTypingUids([]);
+    return () => {};
+  }
+
+  const allowedSet = new Set(participantIds);
+  if (conversationId.startsWith('grp_') && allowedSet.has(currentUserId)) {
+    void rtdbSet(
+      rtdbRef(rtdb, `conversationMembers/${conversationId}/${currentUserId}`),
+      true
+    ).catch(() => {});
+  }
+
+  let latestSnapshot: Record<string, { isTyping?: boolean; updatedAt?: number }> | null = null;
+  let active = true;
+
+  const emit = () => {
+    if (!active) return;
+    if (!latestSnapshot || typeof latestSnapshot !== 'object') {
+      onTypingUids([]);
+      return;
+    }
+    const now = Date.now();
+    const uids: string[] = [];
+    for (const [uid, entry] of Object.entries(latestSnapshot)) {
+      if (uid === currentUserId) continue;
+      if (allowedSet.size > 0 && !allowedSet.has(uid)) continue;
+      if (
+        entry &&
+        entry.isTyping === true &&
+        typeof entry.updatedAt === 'number' &&
+        now - entry.updatedAt < 7500
+      ) {
+        uids.push(uid);
+      }
+    }
+    onTypingUids(uids);
+  };
+
+  const typingNode = rtdbRef(rtdb, `typing/${conversationId}`);
+  const unsub = onValue(
+    typingNode,
+    (snap) => {
+      latestSnapshot = snap.val() as Record<string, { isTyping?: boolean; updatedAt?: number }> | null;
+      emit();
+    },
+    () => {
+      rtdbTypingUnavailable = true;
+      onTypingUids([]);
+    }
+  );
+
+  const sweepTimer = window.setInterval(emit, 2000);
+
+  return () => {
+    active = false;
+    window.clearInterval(sweepTimer);
+    unsub();
+  };
 }

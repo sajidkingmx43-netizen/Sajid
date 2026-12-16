@@ -3,16 +3,329 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>brothers</title>
-    <meta name="description" content="brothers — বন্ধুদের সাথে যুক্ত থাকার আধুনিক, পরিষ্কার নীল-সাদা সোশ্যাল মিডিয়া অ্যাপ।" />
-    <meta property="og:title" content="brothers" />
-    <meta property="og:description" content="brothers — বন্ধুদের সাথে যুক্ত থাকার আধুনিক, পরিষ্কার নীল-সাদা সোশ্যাল মিডিয়া অ্যাপ।" />
+    <title>BROTHERS</title>
+    <meta name="description" content="BROTHERS — বন্ধুদের সাথে যুক্ত থাকার আধুনিক সোশ্যাল মিডিয়া প্ল্যাটফর্ম।" />
+    <meta property="og:title" content="BROTHERS" />
+    <meta property="og:description" content="BROTHERS — বন্ধুদের সাথে যুক্ত থাকার আধুনিক সোশ্যাল মিডিয়া প্ল্যাটফর্ম।" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="theme-color" content="#2563EB" />
+    <meta name="theme-color" content="#101D35" />
     <link rel="icon" type="image/png" href="/assets/aistudio/file_0000000008a0820ba7762e09927b1bd1_05d57450.png" />
     <link rel="apple-touch-icon" href="/assets/aistudio/file_0000000008a0820ba7762e09927b1bd1_05d57450.png" />
     <link rel="manifest" href="/manifest.json" />
+    <script>
+      window.__brothersSplashStartedAt = Date.now();
+      try {
+        var savedMode = localStorage.getItem('brothers_theme_mode');
+        var savedLegacy = localStorage.getItem('brothers_theme');
+        var isDark = false;
+        if (savedMode === 'dark') isDark = true;
+        else if (savedMode === 'auto') {
+          isDark = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        } else if (!savedMode && savedLegacy === 'dark') {
+          isDark = true;
+        }
+        if (isDark) {
+          document.documentElement.classList.add('dark');
+        }
+      } catch {}
+    </script>
+    <style id="brothers-boot-splash-style">
+      @keyframes bs-ambient-open {
+        0% { opacity: 0; transform: scale(0.45); }
+        60% { opacity: 0.92; transform: scale(1.06); }
+        100% { opacity: 0.78; transform: scale(1); }
+      }
+      @keyframes bs-particle-drift {
+        0% { opacity: 0; transform: translate3d(0, 0, 0) scale(0.35); }
+        25% { opacity: 0.9; }
+        80% { opacity: 0.55; }
+        100% { opacity: 0; transform: translate3d(var(--tx, 0px), var(--ty, -44px), 0) scale(var(--s, 1)); }
+      }
+      @keyframes bs-ring-enter-cw {
+        0% { opacity: 0; transform: scale(0.54) rotate(-110deg); }
+        55% { opacity: 0.95; transform: scale(1.03) rotate(12deg); }
+        100% { opacity: 0.88; transform: scale(1) rotate(55deg); }
+      }
+      @keyframes bs-ring-enter-ccw {
+        0% { opacity: 0; transform: scale(0.62) rotate(95deg); }
+        60% { opacity: 0.82; transform: scale(1.02) rotate(-14deg); }
+        100% { opacity: 0.7; transform: scale(1) rotate(-52deg); }
+      }
+      @keyframes bs-pulse-wave {
+        0% { opacity: 0; transform: scale(0.76); }
+        30% { opacity: 0.55; transform: scale(1.02); }
+        100% { opacity: 0; transform: scale(1.36); }
+      }
+      @keyframes bs-logo-halo {
+        0% { opacity: 0; transform: scale(0.55); }
+        60% { opacity: 0.95; transform: scale(1.06); }
+        100% { opacity: 0.82; transform: scale(1); }
+      }
+      @keyframes bs-logo-reveal {
+        0% { opacity: 0; transform: translate3d(0, 10px, 0) scale(0.72); }
+        68% { opacity: 1; transform: translate3d(0, -2px, 0) scale(1.035); }
+        100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+      }
+      @keyframes bs-sweep {
+        0% { opacity: 0; transform: translate3d(-165%, 0, 0) skewX(-20deg); }
+        20% { opacity: 0.95; }
+        80% { opacity: 0.95; }
+        100% { opacity: 0; transform: translate3d(205%, 0, 0) skewX(-20deg); }
+      }
+      @keyframes bs-letter-reveal {
+        0% { opacity: 0; transform: translate3d(0, 14px, 0) scale(0.92); }
+        100% { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+      }
+      @keyframes bs-brand-sweep {
+        0% { opacity: 0; transform: translate3d(-135%, 0, 0) skewX(-18deg); }
+        18% { opacity: 0.95; }
+        82% { opacity: 0.95; }
+        100% { opacity: 0; transform: translate3d(175%, 0, 0) skewX(-18deg); }
+      }
+      @keyframes bs-divider-grow {
+        0% { opacity: 0; transform: scaleX(0); }
+        100% { opacity: 0.9; transform: scaleX(1); }
+      }
+      @keyframes bs-tagline-fade {
+        0% { opacity: 0; transform: translate3d(0, 8px, 0); }
+        100% { opacity: 0.86; transform: translate3d(0, 0, 0); }
+      }
+      #brothers-boot-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        overflow: hidden;
+        contain: layout style paint;
+        user-select: none;
+        -webkit-user-select: none;
+        background: radial-gradient(ellipse at 50% 45%, #16294B 0%, #101D35 48%, #070F1F 100%);
+        font-family: 'Plus Jakarta Sans', 'Hind Siliguri', system-ui, -apple-system, sans-serif;
+        transition: opacity 460ms cubic-bezier(0.22, 1, 0.36, 1), transform 460ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      #brothers-boot-splash.is-exiting {
+        opacity: 0;
+        transform: scale(1.032);
+        pointer-events: none;
+      }
+      #brothers-boot-splash .bs-ambient-glow {
+        position: absolute;
+        left: 50%;
+        top: 46%;
+        width: min(480px, 92vw);
+        height: min(480px, 92vw);
+        margin-left: calc(min(480px, 92vw) / -2);
+        margin-top: calc(min(480px, 92vw) / -2);
+        border-radius: 9999px;
+        pointer-events: none;
+        will-change: transform, opacity;
+        background: radial-gradient(circle, rgba(56, 189, 248, 0.24) 0%, rgba(37, 99, 235, 0.28) 34%, rgba(29, 78, 216, 0.1) 60%, transparent 76%);
+        animation: bs-ambient-open 1200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+      }
+      #brothers-boot-splash .bs-particles {
+        position: absolute;
+        inset: 0;
+        overflow: hidden;
+        pointer-events: none;
+      }
+      #brothers-boot-splash .bs-particle {
+        position: absolute;
+        border-radius: 9999px;
+        background: radial-gradient(circle, #ffffff 0%, #60a5fa 52%, rgba(37, 99, 235, 0) 80%);
+        will-change: transform, opacity;
+        animation-name: bs-particle-drift;
+        animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+        animation-fill-mode: both;
+      }
+      #brothers-boot-splash .bs-center {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+      }
+      #brothers-boot-splash .bs-energy-stage {
+        position: relative;
+        width: 158px;
+        height: 158px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      @media (min-width: 640px) {
+        #brothers-boot-splash .bs-energy-stage {
+          width: 182px;
+          height: 182px;
+        }
+      }
+      #brothers-boot-splash .bs-ring-svg {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        will-change: transform, opacity;
+      }
+      #brothers-boot-splash .bs-ring-outer {
+        animation: bs-ring-enter-cw 1650ms cubic-bezier(0.16, 1, 0.3, 1) 180ms both;
+      }
+      #brothers-boot-splash .bs-ring-inner {
+        animation: bs-ring-enter-ccw 1750ms cubic-bezier(0.16, 1, 0.3, 1) 260ms both;
+      }
+      #brothers-boot-splash .bs-pulse-wave {
+        position: absolute;
+        inset: 14px;
+        border-radius: 9999px;
+        border: 1.5px solid rgba(96, 165, 250, 0.58);
+        pointer-events: none;
+        will-change: transform, opacity;
+        animation: bs-pulse-wave 1150ms cubic-bezier(0.16, 1, 0.3, 1) 620ms both;
+      }
+      #brothers-boot-splash .bs-logo-halo {
+        position: absolute;
+        inset: 10px;
+        border-radius: 9999px;
+        pointer-events: none;
+        will-change: transform, opacity;
+        background: radial-gradient(circle, rgba(59, 130, 246, 0.62) 0%, rgba(37, 99, 235, 0.24) 48%, transparent 72%);
+        animation: bs-logo-halo 1050ms cubic-bezier(0.16, 1, 0.3, 1) 480ms both;
+      }
+      #brothers-boot-splash .bs-logo-card {
+        position: relative;
+        width: 92px;
+        height: 92px;
+        padding: 4px;
+        border-radius: 26px;
+        background: linear-gradient(145deg, rgba(125, 211, 252, 0.68) 0%, rgba(15, 23, 42, 0.96) 52%, rgba(59, 130, 246, 0.58) 100%);
+        box-shadow: 0 20px 52px -10px rgba(37, 99, 235, 0.72), 0 0 28px rgba(56, 189, 248, 0.34), inset 0 1px 1px rgba(255, 255, 255, 0.38);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        will-change: transform, opacity;
+        animation: bs-logo-reveal 760ms cubic-bezier(0.16, 1, 0.3, 1) 540ms both;
+      }
+      @media (min-width: 640px) {
+        #brothers-boot-splash .bs-logo-card {
+          width: 106px;
+          height: 106px;
+          border-radius: 28px;
+        }
+      }
+      #brothers-boot-splash .bs-logo-inner {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        border-radius: 22px;
+        overflow: hidden;
+        background: linear-gradient(135deg, #2563eb, #1d4ed8);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      @media (min-width: 640px) {
+        #brothers-boot-splash .bs-logo-inner {
+          border-radius: 24px;
+        }
+      }
+      #brothers-boot-splash .bs-logo-fallback {
+        font-size: 36px;
+        font-weight: 800;
+        color: #ffffff;
+        line-height: 1;
+      }
+      #brothers-boot-splash .bs-logo-img {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+      }
+      #brothers-boot-splash .bs-light-sweep {
+        position: absolute;
+        inset: -20% 0;
+        width: 62%;
+        pointer-events: none;
+        background: linear-gradient(105deg, transparent 0%, rgba(147, 197, 253, 0.16) 34%, rgba(255, 255, 255, 0.72) 50%, rgba(56, 189, 248, 0.24) 66%, transparent 100%);
+        will-change: transform, opacity;
+        animation: bs-sweep 680ms cubic-bezier(0.22, 1, 0.36, 1) 820ms both;
+      }
+      #brothers-boot-splash .bs-brand-wrap {
+        position: relative;
+        display: inline-block;
+        margin-top: 20px;
+        overflow: hidden;
+        padding: 4px 10px;
+      }
+      #brothers-boot-splash .bs-title {
+        margin: 0;
+        padding-left: 0.24em;
+        font-size: 29px;
+        line-height: 1.15;
+        font-weight: 800;
+        letter-spacing: 0.24em;
+        color: #f8fafc;
+        text-shadow: 0 0 24px rgba(59, 130, 246, 0.65), 0 2px 10px rgba(29, 78, 216, 0.45);
+      }
+      @media (min-width: 640px) {
+        #brothers-boot-splash .bs-title {
+          font-size: 36px;
+        }
+      }
+      #brothers-boot-splash .bs-letter {
+        display: inline-block;
+        will-change: transform, opacity;
+        animation: bs-letter-reveal 440ms cubic-bezier(0.16, 1, 0.3, 1) both;
+      }
+      #brothers-boot-splash .bs-brand-sweep {
+        position: absolute;
+        inset: 0;
+        width: 48%;
+        pointer-events: none;
+        background: linear-gradient(102deg, transparent 0%, rgba(56, 189, 248, 0.16) 28%, rgba(191, 219, 254, 0.78) 50%, rgba(59, 130, 246, 0.2) 72%, transparent 100%);
+        mix-blend-mode: screen;
+        will-change: transform, opacity;
+        animation: bs-brand-sweep 680ms cubic-bezier(0.22, 1, 0.36, 1) 1320ms both;
+      }
+      #brothers-boot-splash .bs-divider {
+        width: 108px;
+        height: 2px;
+        margin-top: 10px;
+        border-radius: 9999px;
+        background: linear-gradient(90deg, transparent 0%, #38bdf8 35%, #60a5fa 65%, transparent 100%);
+        will-change: transform, opacity;
+        animation: bs-divider-grow 480ms cubic-bezier(0.16, 1, 0.3, 1) 1340ms both;
+      }
+      #brothers-boot-splash .bs-tagline {
+        margin: 10px 0 0;
+        font-size: 11px;
+        line-height: 1.4;
+        font-weight: 600;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+        color: rgba(191, 219, 254, 0.86);
+        will-change: transform, opacity;
+        animation: bs-tagline-fade 460ms cubic-bezier(0.16, 1, 0.3, 1) 1440ms both;
+      }
+      @media (min-width: 640px) {
+        #brothers-boot-splash .bs-tagline {
+          font-size: 12px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #brothers-boot-splash,
+        #brothers-boot-splash * {
+          animation-duration: 0.01ms !important;
+          animation-delay: 0ms !important;
+          transition-duration: 0.01ms !important;
+        }
+      }
+    </style>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -20,7 +333,82 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#F4F7FB] text-slate-900 antialiased selection:bg-blue-100 selection:text-blue-900">
+  <body class="bg-[#F4F8FF] dark:bg-[#081020] text-[#101D35] dark:text-[#F1F6FF] antialiased selection:bg-[#EAF2FF] selection:text-[#101D35]">
+    <div id="brothers-boot-splash" role="status" aria-label="BROTHERS" style="background:#101D35;">
+      <div class="bs-ambient-glow" aria-hidden="true"></div>
+      <div class="bs-particles" aria-hidden="true">
+        <span class="bs-particle" style="left:44%;top:44%;width:4px;height:4px;animation-delay:80ms;animation-duration:1550ms;--tx:-46px;--ty:-54px;--s:1.1;"></span>
+        <span class="bs-particle" style="left:56%;top:44%;width:3px;height:3px;animation-delay:140ms;animation-duration:1500ms;--tx:50px;--ty:-50px;--s:1;"></span>
+        <span class="bs-particle" style="left:40%;top:50%;width:4px;height:4px;animation-delay:180ms;animation-duration:1650ms;--tx:-68px;--ty:-16px;--s:1.15;"></span>
+        <span class="bs-particle" style="left:60%;top:50%;width:4px;height:4px;animation-delay:120ms;animation-duration:1550ms;--tx:66px;--ty:-14px;--s:1.05;"></span>
+        <span class="bs-particle" style="left:45%;top:56%;width:3px;height:3px;animation-delay:220ms;animation-duration:1600ms;--tx:-48px;--ty:48px;--s:0.95;"></span>
+        <span class="bs-particle" style="left:55%;top:55%;width:4px;height:4px;animation-delay:160ms;animation-duration:1600ms;--tx:52px;--ty:44px;--s:1.1;"></span>
+        <span class="bs-particle" style="left:50%;top:41%;width:5px;height:5px;animation-delay:90ms;animation-duration:1650ms;--tx:0px;--ty:-68px;--s:1.2;"></span>
+        <span class="bs-particle" style="left:50%;top:59%;width:4px;height:4px;animation-delay:200ms;animation-duration:1650ms;--tx:0px;--ty:66px;--s:1.05;"></span>
+      </div>
+      <div class="bs-center">
+        <div class="bs-energy-stage">
+          <svg class="bs-ring-svg bs-ring-outer" viewBox="0 0 180 180" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="bs-ring-grad-1" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.95" />
+                <stop offset="50%" stop-color="#3b82f6" stop-opacity="0.9" />
+                <stop offset="100%" stop-color="#60a5fa" stop-opacity="0.15" />
+              </linearGradient>
+            </defs>
+            <circle cx="90" cy="90" r="82" stroke="rgba(59,130,246,0.16)" stroke-width="1" />
+            <circle cx="90" cy="90" r="82" stroke="url(#bs-ring-grad-1)" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="155 105 85 170" />
+            <circle cx="90" cy="8" r="2.8" fill="#7dd3fc" />
+            <circle cx="90" cy="172" r="2.4" fill="#60a5fa" />
+          </svg>
+          <svg class="bs-ring-svg bs-ring-inner" viewBox="0 0 180 180" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="bs-ring-grad-2" x1="100%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.85" />
+                <stop offset="100%" stop-color="#2563eb" stop-opacity="0.1" />
+              </linearGradient>
+            </defs>
+            <circle cx="90" cy="90" r="70" stroke="url(#bs-ring-grad-2)" stroke-width="1.3" stroke-linecap="round" stroke-dasharray="88 125 60 165" />
+          </svg>
+          <div class="bs-pulse-wave" aria-hidden="true"></div>
+          <div class="bs-logo-halo" aria-hidden="true"></div>
+          <div class="bs-logo-card">
+            <div class="bs-logo-inner">
+              <span class="bs-logo-fallback" aria-hidden="true">B</span>
+              <img
+                class="bs-logo-img"
+                src="/assets/aistudio/file_0000000008a0820ba7762e09927b1bd1_05d57450.png"
+                alt="BROTHERS logo"
+                referrerpolicy="no-referrer"
+                decoding="sync"
+                onerror="this.style.display='none'"
+              />
+              <div class="bs-light-sweep" aria-hidden="true"></div>
+            </div>
+          </div>
+        </div>
+        <div class="bs-brand-wrap">
+          <h1 class="bs-title" aria-label="BROTHERS">
+            <span class="bs-letter" style="animation-delay:980ms">B</span><span class="bs-letter" style="animation-delay:1022ms">R</span><span class="bs-letter" style="animation-delay:1064ms">O</span><span class="bs-letter" style="animation-delay:1106ms">T</span><span class="bs-letter" style="animation-delay:1148ms">H</span><span class="bs-letter" style="animation-delay:1190ms">E</span><span class="bs-letter" style="animation-delay:1232ms">R</span><span class="bs-letter" style="animation-delay:1274ms">S</span>
+          </h1>
+          <div class="bs-brand-sweep" aria-hidden="true"></div>
+        </div>
+        <div class="bs-divider" aria-hidden="true"></div>
+        <p class="bs-tagline">Connect. Share. Stay Together.</p>
+      </div>
+    </div>
+    <script>
+      window.setTimeout(function () {
+        var el = document.getElementById('brothers-boot-splash');
+        if (el && el.parentNode && !window.__brothersSplashHandledByApp) {
+          window.__brothersStartupDone = true;
+          el.classList.add('is-exiting');
+          window.setTimeout(function () {
+            if (el && el.parentNode) el.parentNode.removeChild(el);
+          }, 460);
+        }
+      }, 2800);
+    </script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
