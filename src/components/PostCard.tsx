@@ -22,8 +22,9 @@ import {
   subscribePostComments,
   updatePostText,
 } from '../services/brothersApi';
-import type { Post, PostComment, ReactionType, UserPublic } from '../types';
+import type { Post, PostBackgroundStyle, PostComment, ReactionType, UserPublic } from '../types';
 import { useAppPreferences } from '../utils/i18n';
+import { getPostBackgroundPreset, POST_BACKGROUND_PRESETS } from '../utils/postStyles';
 import { Avatar, ResilientImage } from './Avatar';
 import { ReportModal } from './ReportModal';
 import { VideoPlayer } from './VideoPlayer';
@@ -35,6 +36,7 @@ interface PostCardProps {
   isSaved?: boolean;
   onToggleSave?: (postId: string, currentlySaved: boolean) => void;
   isAdmin?: boolean;
+  defaultShowComments?: boolean;
   onAuthorClick: (userId: string) => void;
   onHashtagClick?: (tag: string) => void;
   onPostDeleted?: (postId: string) => void;
@@ -56,6 +58,7 @@ export const PostCard: React.FC<PostCardProps> = ({
   isSaved = false,
   onToggleSave,
   isAdmin = false,
+  defaultShowComments = false,
   onAuthorClick,
   onHashtagClick,
   onPostDeleted,
@@ -66,7 +69,7 @@ export const PostCard: React.FC<PostCardProps> = ({
   );
   const [likeBusy, setLikeBusy] = useState(false);
   const [showReactionTray, setShowReactionTray] = useState(false);
-  const [showComments, setShowComments] = useState(false);
+  const [showComments, setShowComments] = useState(defaultShowComments);
   const [comments, setComments] = useState<PostComment[]>([]);
   const [commentText, setCommentText] = useState('');
   const [replyingTo, setReplyingTo] = useState<{ id: string; name: string } | null>(null);
@@ -75,6 +78,7 @@ export const PostCard: React.FC<PostCardProps> = ({
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [editText, setEditText] = useState(post.text || '');
+  const [editBgStyle, setEditBgStyle] = useState<PostBackgroundStyle>(post.backgroundStyle || 'none');
   const [editBusy, setEditBusy] = useState(false);
   const [actionError, setActionError] = useState('');
   const [shareCopied, setShareCopied] = useState(false);
@@ -187,7 +191,11 @@ export const PostCard: React.FC<PostCardProps> = ({
     setActionError('');
     setEditBusy(true);
     try {
-      await updatePostText(post.id, editText);
+      await updatePostText(
+        post.id,
+        editText,
+        !post.imageURL && !post.videoURL ? editBgStyle : undefined
+      );
       setIsEditing(false);
     } catch (err) {
       setActionError(
@@ -261,7 +269,7 @@ export const PostCard: React.FC<PostCardProps> = ({
 
   const activeReactionMeta = REACTIONS.find((r) => r.type === myReaction);
 
-  const renderCaptionWithHashtags = (caption: string) => {
+  const renderCaptionWithHashtags = (caption: string, onStyledBg = false) => {
     const regex = /(#[\p{L}\p{N}_]{1,36})/gu;
     const parts = caption.split(regex);
     return parts.map((part, idx) => {
@@ -272,7 +280,11 @@ export const PostCard: React.FC<PostCardProps> = ({
             key={`${part}-${idx}`}
             type="button"
             onClick={() => onHashtagClick?.(tag)}
-            className="text-[#397BDB] dark:text-[#7BB2FF] font-semibold hover:underline"
+            className={
+              onStyledBg
+                ? 'text-white underline decoration-white/70 font-bold hover:opacity-90'
+                : 'text-[#397BDB] dark:text-[#7BB2FF] font-semibold hover:underline'
+            }
           >
             {part}
           </button>
@@ -281,6 +293,12 @@ export const PostCard: React.FC<PostCardProps> = ({
       return <React.Fragment key={idx}>{part}</React.Fragment>;
     });
   };
+
+  const hasStyledBackground =
+    Boolean(post.backgroundStyle && post.backgroundStyle !== 'none') &&
+    !post.imageURL &&
+    !post.videoURL;
+  const postBgPreset = getPostBackgroundPreset(post.backgroundStyle);
 
   return (
     <>
@@ -332,6 +350,7 @@ export const PostCard: React.FC<PostCardProps> = ({
                 type="button"
                 onClick={() => {
                   setEditText(post.text || '');
+                  setEditBgStyle(post.backgroundStyle || 'none');
                   setIsEditing((prev) => !prev);
                 }}
                 aria-label={t('পোস্ট এডিট করুন', 'Edit post')}
@@ -415,7 +434,7 @@ export const PostCard: React.FC<PostCardProps> = ({
 
         {/* Post Text / Inline Edit */}
         {isEditing ? (
-          <form onSubmit={handleSaveEdit} className="px-4 pb-3 space-y-2">
+          <form onSubmit={handleSaveEdit} className="px-4 pb-3 space-y-2.5">
             <textarea
               value={editText}
               onChange={(e) => setEditText(e.target.value)}
@@ -423,6 +442,23 @@ export const PostCard: React.FC<PostCardProps> = ({
               maxLength={2000}
               className="w-full px-3.5 py-2.5 rounded-xl border border-[#397BDB] bg-[#EAF2FF]/45 dark:bg-[#16243F] text-sm text-[#101D35] dark:text-white focus:outline-none"
             />
+            {!post.imageURL && !post.videoURL && (
+              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar py-0.5">
+                {POST_BACKGROUND_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => setEditBgStyle(preset.id)}
+                    aria-label={lang === 'en' ? preset.labelEn : preset.labelBn}
+                    className={`w-7 h-7 rounded-lg shrink-0 ${preset.swatchClass} ${
+                      editBgStyle === preset.id
+                        ? 'ring-2 ring-offset-1 ring-[#397BDB]'
+                        : ''
+                    }`}
+                  />
+                ))}
+              </div>
+            )}
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
@@ -442,11 +478,21 @@ export const PostCard: React.FC<PostCardProps> = ({
           </form>
         ) : (
           post.text && (
-            <div className="px-4 pb-3">
-              <p className="text-[15px] leading-relaxed text-[#101D35]/90 dark:text-[#EAF2FF]/90 whitespace-pre-wrap break-words">
-                {renderCaptionWithHashtags(post.text)}
-              </p>
-            </div>
+            hasStyledBackground ? (
+              <div
+                className={`min-h-[190px] sm:min-h-[220px] px-6 py-8 flex items-center justify-center text-center ${postBgPreset.cardClass}`}
+              >
+                <p className="text-lg sm:text-xl font-bold leading-relaxed text-white whitespace-pre-wrap break-words max-w-lg">
+                  {renderCaptionWithHashtags(post.text, true)}
+                </p>
+              </div>
+            ) : (
+              <div className="px-4 pb-3">
+                <p className="text-[15px] leading-relaxed text-[#101D35]/90 dark:text-[#EAF2FF]/90 whitespace-pre-wrap break-words">
+                  {renderCaptionWithHashtags(post.text)}
+                </p>
+              </div>
+            )
           )
         )}
 
@@ -487,6 +533,11 @@ export const PostCard: React.FC<PostCardProps> = ({
             </span>
           </div>
           <div className="flex items-center gap-3">
+            {(post.viewsCount ?? 0) > 0 && (
+              <span className="tabular-nums font-medium">
+                {num(post.viewsCount || 0)} {t('ভিউ', 'Views')}
+              </span>
+            )}
             <button
               type="button"
               onClick={() => setShowComments((prev) => !prev)}

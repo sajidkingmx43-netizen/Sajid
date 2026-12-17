@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Clapperboard,
   CornerDownRight,
+  Eye,
   Flag,
   Heart,
   Loader2,
@@ -14,6 +15,7 @@ import {
   Pause,
   Play,
   Plus,
+  RotateCcw,
   Search,
   Send,
   Share2,
@@ -30,6 +32,7 @@ import {
   deletePost,
   deletePostComment,
   incrementPostShareCount,
+  incrementPostViewCount,
   setPostReaction,
   subscribePostComments,
   toggleFollowCreator,
@@ -142,6 +145,14 @@ const ReelSlide: React.FC<ReelSlideProps> = ({
       video.pause();
     }
   }, [isActive, isMuted, videoError]);
+
+  useEffect(() => {
+    if (!isActive || !post.videoURL || videoError) return;
+    const timer = window.setTimeout(() => {
+      void incrementPostViewCount(post.id);
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [isActive, post.id, post.videoURL, videoError]);
 
   const handleTapVideo = () => {
     const video = videoRef.current;
@@ -272,13 +283,26 @@ const ReelSlide: React.FC<ReelSlideProps> = ({
           className="w-full h-full object-contain bg-black opacity-85"
         />
       ) : (
-        <div className="text-center text-slate-300 px-6">
-          <Clapperboard className="w-10 h-10 mx-auto mb-2 opacity-60" />
+        <div className="text-center text-slate-300 px-6 space-y-2.5">
+          <Clapperboard className="w-10 h-10 mx-auto opacity-60" />
           <p className="text-sm font-semibold">
             {videoError
               ? t('ভিডিওটি চালানো যায়নি', 'Unable to play video')
               : t('ভিডিও প্রস্তুত হচ্ছে...', 'Loading video...')}
           </p>
+          {videoError && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setVideoError(false);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-semibold"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>{t('আবার চেষ্টা করুন', 'Retry')}</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -486,8 +510,13 @@ const ReelSlide: React.FC<ReelSlideProps> = ({
               <p className="text-sm font-bold text-white drop-shadow truncate">
                 {displayAuthorName}
               </p>
-              <p className="text-[11px] text-white/75 drop-shadow">
-                {relTime(post.createdAt)}
+              <p className="text-[11px] text-white/75 drop-shadow flex items-center gap-2 tabular-nums">
+                <span>{relTime(post.createdAt)}</span>
+                <span aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1">
+                  <Eye className="w-3 h-3" />
+                  <span>{num(post.viewsCount || 0)}</span>
+                </span>
               </p>
             </div>
           </button>

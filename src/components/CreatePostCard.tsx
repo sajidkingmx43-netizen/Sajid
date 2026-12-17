@@ -6,11 +6,13 @@ import {
   Clapperboard,
   Film,
   ImagePlus,
+  Palette,
   Send,
+  Smile,
   X,
 } from 'lucide-react';
 import { createPost } from '../services/brothersApi';
-import type { UserPublic } from '../types';
+import type { PostBackgroundStyle, UserPublic } from '../types';
 import {
   fetchMediaHostingStatus,
   uploadMediaToCloudinary,
@@ -18,6 +20,11 @@ import {
 import { useAppPreferences } from '../utils/i18n';
 import { compressImageFile, SAMPLE_POST_IMAGES } from '../utils/image';
 import { formatFileSize, validateImageFile, validateVideoFile } from '../utils/media';
+import {
+  getPostBackgroundPreset,
+  POST_BACKGROUND_PRESETS,
+  SOCIAL_EMOJIS,
+} from '../utils/postStyles';
 import { Avatar } from './Avatar';
 import { CameraCaptureModal } from './CameraCaptureModal';
 
@@ -38,6 +45,9 @@ export const CreatePostCard: React.FC<CreatePostCardProps> = ({
   const [videoFile, setVideoFile] = useState<File | null>(null);
   const [videoPreviewUrl, setVideoPreviewUrl] = useState('');
   const [publishAsReel, setPublishAsReel] = useState(true);
+  const [backgroundStyle, setBackgroundStyle] = useState<PostBackgroundStyle>('none');
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [showBgPicker, setShowBgPicker] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -48,6 +58,7 @@ export const CreatePostCard: React.FC<CreatePostCardProps> = ({
 
   const imageInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -165,6 +176,7 @@ export const CreatePostCard: React.FC<CreatePostCardProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     if (!text.trim() && !imageURL && !videoFile) {
       setError(
         t(
@@ -200,10 +212,15 @@ export const CreatePostCard: React.FC<CreatePostCardProps> = ({
           isReel: publishAsReel,
         });
       } else {
-        await createPost(currentUser, text, imageURL);
+        await createPost(currentUser, text, imageURL, {
+          backgroundStyle: !imageURL ? backgroundStyle : 'none',
+        });
       }
 
       setText('');
+      setBackgroundStyle('none');
+      setShowEmojiPicker(false);
+      setShowBgPicker(false);
       clearImage();
       clearVideo();
       setShowSamplePicker(false);
@@ -227,7 +244,25 @@ export const CreatePostCard: React.FC<CreatePostCardProps> = ({
     }
   };
 
+  const insertEmoji = (emoji: string) => {
+    const el = textareaRef.current;
+    if (!el) {
+      setText((prev) => `${prev}${emoji}`.slice(0, 2000));
+      return;
+    }
+    const start = el.selectionStart ?? text.length;
+    const end = el.selectionEnd ?? text.length;
+    const nextValue = `${text.slice(0, start)}${emoji}${text.slice(end)}`.slice(0, 2000);
+    setText(nextValue);
+    window.requestAnimationFrame(() => {
+      el.focus();
+      const nextCursor = Math.min(nextValue.length, start + emoji.length);
+      el.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
+
   const hasMedia = Boolean(imageURL || videoFile);
+  const activeBgPreset = getPostBackgroundPreset(!hasMedia ? backgroundStyle : 'none');
 
   return (
     <>
@@ -245,25 +280,108 @@ export const CreatePostCard: React.FC<CreatePostCardProps> = ({
           >
             <Avatar src={currentUser.photoURL} name={currentUser.displayName} size="md" />
           </button>
-          <div className="flex-1 min-w-0">
-            <textarea
-              value={text}
-              onChange={(e) => {
-                setText(e.target.value);
-                if (successMsg) setSuccessMsg('');
-              }}
-              rows={2}
-              maxLength={2000}
-              disabled={isSubmitting}
-              placeholder={
-                lang === 'en'
-                  ? `Share what's new, ${currentUser.displayName}... (#hashtags)`
-                  : `নতুন কিছু শেয়ার করুন, ${currentUser.displayName}... (#হ্যাশট্যাগ)`
-              }
-              className="w-full resize-none bg-[#EAF2FF]/45 dark:bg-[#16243F] border border-[#101D35]/10 dark:border-white/10 rounded-2xl px-3.5 py-2.5 text-sm text-[#101D35] dark:text-white placeholder:text-[#101D35]/45 dark:placeholder:text-[#EAF2FF]/45 focus:outline-none focus:bg-white dark:focus:bg-[#16243F] focus:border-[#397BDB] focus:ring-2 focus:ring-[#397BDB]/20 transition-colors disabled:opacity-60"
-            />
+          <div className="flex-1 min-w-0 space-y-2">
+            {!hasMedia && backgroundStyle !== 'none' ? (
+              <div
+                className={`rounded-2xl p-4 sm:p-5 min-h-[132px] flex items-center justify-center shadow-inner transition-all ${activeBgPreset.cardClass}`}
+              >
+                <textarea
+                  ref={textareaRef}
+                  value={text}
+                  onChange={(e) => {
+                    setText(e.target.value);
+                    if (successMsg) setSuccessMsg('');
+                  }}
+                  rows={3}
+                  maxLength={2000}
+                  disabled={isSubmitting}
+                  placeholder={
+                    lang === 'en'
+                      ? `Write a styled post, ${currentUser.displayName}...`
+                      : `রঙিন ব্যাকগ্রাউন্ডে কিছু লিখুন, ${currentUser.displayName}...`
+                  }
+                  className="w-full resize-none bg-transparent text-center text-base sm:text-lg font-bold text-white placeholder:text-white/70 focus:outline-none"
+                />
+              </div>
+            ) : (
+              <textarea
+                ref={textareaRef}
+                value={text}
+                onChange={(e) => {
+                  setText(e.target.value);
+                  if (successMsg) setSuccessMsg('');
+                }}
+                rows={2}
+                maxLength={2000}
+                disabled={isSubmitting}
+                placeholder={
+                  lang === 'en'
+                    ? `Share what's new, ${currentUser.displayName}... (#hashtags)`
+                    : `নতুন কিছু শেয়ার করুন, ${currentUser.displayName}... (#হ্যাশট্যাগ)`
+                }
+                className="w-full resize-none bg-[#EAF2FF]/45 dark:bg-[#16243F] border border-[#101D35]/10 dark:border-white/10 rounded-2xl px-3.5 py-2.5 text-sm text-[#101D35] dark:text-white placeholder:text-[#101D35]/45 dark:placeholder:text-[#EAF2FF]/45 focus:outline-none focus:bg-white dark:focus:bg-[#16243F] focus:border-[#397BDB] focus:ring-2 focus:ring-[#397BDB]/20 transition-colors disabled:opacity-60"
+              />
+            )}
           </div>
         </div>
+
+        {/* Emoji Picker Panel */}
+        {showEmojiPicker && (
+          <div className="mt-3 p-2.5 rounded-2xl bg-[#EAF2FF]/75 dark:bg-[#16243F] border border-[#397BDB]/20">
+            <div className="flex items-center justify-between mb-1.5 px-1">
+              <span className="text-[11px] font-bold text-[#101D35]/75 dark:text-[#EAF2FF]/80">
+                {t('ইমোজি যোগ করুন', 'Insert Emoji')}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowEmojiPicker(false)}
+                className="text-[11px] font-semibold text-[#397BDB] hover:underline"
+              >
+                {t('বন্ধ করুন', 'Close')}
+              </button>
+            </div>
+            <div className="grid grid-cols-8 gap-1">
+              {SOCIAL_EMOJIS.map((emoji) => (
+                <button
+                  key={emoji}
+                  type="button"
+                  onClick={() => insertEmoji(emoji)}
+                  className="min-h-[36px] rounded-xl text-lg hover:bg-white dark:hover:bg-[#0F1A2E] transition-transform active:scale-90 flex items-center justify-center"
+                >
+                  {emoji}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Background Style Selector (Text Posts Only) */}
+        {showBgPicker && !hasMedia && (
+          <div className="mt-3 p-2.5 rounded-2xl bg-[#EAF2FF]/75 dark:bg-[#16243F] border border-[#397BDB]/20">
+            <p className="text-[11px] font-bold text-[#101D35]/75 dark:text-[#EAF2FF]/80 mb-2 px-1">
+              {t('পোস্ট ব্যাকগ্রাউন্ড বেছে নিন:', 'Choose Post Background:')}
+            </p>
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 px-1">
+              {POST_BACKGROUND_PRESETS.map((preset) => {
+                const selected = backgroundStyle === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => setBackgroundStyle(preset.id)}
+                    title={lang === 'en' ? preset.labelEn : preset.labelBn}
+                    aria-label={lang === 'en' ? preset.labelEn : preset.labelBn}
+                    className={`w-9 h-9 rounded-xl shrink-0 transition-transform ${preset.swatchClass} ${
+                      selected
+                        ? 'ring-2 ring-offset-2 ring-[#397BDB] dark:ring-offset-[#0F1A2E] scale-105'
+                        : 'hover:scale-105'
+                    }`}
+                  />
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Photo Preview */}
         {imageURL && (
@@ -397,7 +515,7 @@ export const CreatePostCard: React.FC<CreatePostCardProps> = ({
         )}
 
         <div className="mt-3 pt-2.5 border-t border-[#101D35]/8 dark:border-white/8 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-          <div className="grid grid-cols-4 sm:flex items-center gap-1.5 w-full sm:w-auto">
+          <div className="grid grid-cols-5 sm:flex items-center gap-1.5 w-full sm:w-auto">
             <input
               ref={imageInputRef}
               type="file"
@@ -416,19 +534,19 @@ export const CreatePostCard: React.FC<CreatePostCardProps> = ({
               type="button"
               disabled={isSubmitting}
               onClick={() => imageInputRef.current?.click()}
-              className="inline-flex items-center justify-center gap-1 px-2 sm:px-3 min-h-[44px] min-w-0 rounded-xl text-[11px] sm:text-xs font-semibold text-[#101D35] dark:text-[#EAF2FF] bg-[#EAF2FF]/80 dark:bg-[#16243F] hover:bg-[#EAF2FF] dark:hover:bg-[#1E2F52] disabled:opacity-50 transition-colors whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1 px-1.5 sm:px-2.5 min-h-[44px] min-w-0 rounded-xl text-[11px] sm:text-xs font-semibold text-[#101D35] dark:text-[#EAF2FF] bg-[#EAF2FF]/80 dark:bg-[#16243F] hover:bg-[#EAF2FF] dark:hover:bg-[#1E2F52] disabled:opacity-50 transition-colors whitespace-nowrap"
             >
               <ImagePlus className="w-4 h-4 text-[#397BDB] shrink-0" />
-              <span className="truncate">{t('ছবি', 'Photo')}</span>
+              <span className="hidden xs:inline sm:inline truncate">{t('ছবি', 'Photo')}</span>
             </button>
             <button
               type="button"
               disabled={isSubmitting}
               onClick={() => setCameraOpen(true)}
-              className="inline-flex items-center justify-center gap-1 px-2 sm:px-3 min-h-[44px] min-w-0 rounded-xl text-[11px] sm:text-xs font-semibold text-[#101D35] dark:text-[#EAF2FF] bg-[#EAF2FF]/80 dark:bg-[#16243F] hover:bg-[#EAF2FF] dark:hover:bg-[#1E2F52] disabled:opacity-50 transition-colors whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1 px-1.5 sm:px-2.5 min-h-[44px] min-w-0 rounded-xl text-[11px] sm:text-xs font-semibold text-[#101D35] dark:text-[#EAF2FF] bg-[#EAF2FF]/80 dark:bg-[#16243F] hover:bg-[#EAF2FF] dark:hover:bg-[#1E2F52] disabled:opacity-50 transition-colors whitespace-nowrap"
             >
               <Camera className="w-4 h-4 text-[#397BDB] shrink-0" />
-              <span className="truncate">{t('ক্যামেরা', 'Camera')}</span>
+              <span className="hidden xs:inline sm:inline truncate">{t('ক্যামেরা', 'Camera')}</span>
             </button>
             <button
               type="button"
@@ -439,19 +557,50 @@ export const CreatePostCard: React.FC<CreatePostCardProps> = ({
                   ? t('Cloudinary Secrets প্রয়োজন', 'Requires Cloudinary Secrets')
                   : undefined
               }
-              className="inline-flex items-center justify-center gap-1 px-2 sm:px-3 min-h-[44px] min-w-0 rounded-xl text-[11px] sm:text-xs font-semibold text-[#101D35] dark:text-[#EAF2FF] bg-[#EAF2FF]/80 dark:bg-[#16243F] hover:bg-[#EAF2FF] dark:hover:bg-[#1E2F52] disabled:opacity-50 transition-colors whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1 px-1.5 sm:px-2.5 min-h-[44px] min-w-0 rounded-xl text-[11px] sm:text-xs font-semibold text-[#101D35] dark:text-[#EAF2FF] bg-[#EAF2FF]/80 dark:bg-[#16243F] hover:bg-[#EAF2FF] dark:hover:bg-[#1E2F52] disabled:opacity-50 transition-colors whitespace-nowrap"
             >
               <Film className="w-4 h-4 text-[#397BDB] shrink-0" />
-              <span className="truncate">{t('ভিডিও', 'Video')}</span>
+              <span className="hidden xs:inline sm:inline truncate">{t('ভিডিও', 'Video')}</span>
             </button>
             <button
               type="button"
               disabled={isSubmitting}
-              onClick={() => setShowSamplePicker((prev) => !prev)}
-              className="inline-flex items-center justify-center px-2 sm:px-2.5 min-h-[44px] min-w-0 rounded-xl text-[11px] sm:text-xs font-semibold text-[#101D35]/70 dark:text-[#EAF2FF]/75 bg-[#EAF2FF]/45 sm:bg-transparent dark:bg-[#16243F]/70 sm:dark:bg-transparent hover:bg-[#EAF2FF]/70 dark:hover:bg-[#16243F] disabled:opacity-50 transition-colors whitespace-nowrap"
+              onClick={() => setShowEmojiPicker((prev) => !prev)}
+              aria-label={t('ইমোজি', 'Emoji')}
+              className={`inline-flex items-center justify-center gap-1 px-1.5 sm:px-2.5 min-h-[44px] min-w-0 rounded-xl text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap ${
+                showEmojiPicker
+                  ? 'bg-[#397BDB] text-white'
+                  : 'text-[#101D35] dark:text-[#EAF2FF] bg-[#EAF2FF]/80 dark:bg-[#16243F] hover:bg-[#EAF2FF] dark:hover:bg-[#1E2F52]'
+              }`}
             >
-              <span className="truncate">{t('নমুনা', 'Sample')}</span>
+              <Smile className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline truncate">{t('ইমোজি', 'Emoji')}</span>
             </button>
+            {!hasMedia ? (
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => setShowBgPicker((prev) => !prev)}
+                aria-label={t('ব্যাকগ্রাউন্ড', 'Background')}
+                className={`inline-flex items-center justify-center gap-1 px-1.5 sm:px-2.5 min-h-[44px] min-w-0 rounded-xl text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap ${
+                  showBgPicker || backgroundStyle !== 'none'
+                    ? 'bg-[#397BDB] text-white'
+                    : 'text-[#101D35]/75 dark:text-[#EAF2FF]/80 bg-[#EAF2FF]/60 dark:bg-[#16243F]/80 hover:bg-[#EAF2FF] dark:hover:bg-[#1E2F52]'
+                }`}
+              >
+                <Palette className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline truncate">{t('রঙ', 'Theme')}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => setShowSamplePicker((prev) => !prev)}
+                className="inline-flex items-center justify-center px-1.5 sm:px-2.5 min-h-[44px] min-w-0 rounded-xl text-[11px] sm:text-xs font-semibold text-[#101D35]/70 dark:text-[#EAF2FF]/75 bg-[#EAF2FF]/45 dark:bg-[#16243F]/70 hover:bg-[#EAF2FF]/70 transition-colors whitespace-nowrap"
+              >
+                <span className="truncate">{t('নমুনা', 'Sample')}</span>
+              </button>
+            )}
           </div>
 
           <button

@@ -4,6 +4,7 @@ import {
   Check,
   MessageCircle,
   Search,
+  Sparkles,
   UserCheck,
   UserMinus,
   UserPlus,
@@ -18,6 +19,7 @@ import {
   toggleFollowCreator,
 } from '../services/brothersApi';
 import type { FollowEdge, Friendship, UserPublic } from '../types';
+import { getMutualConnectionsForUser } from '../utils/achievements';
 import { useAppPreferences } from '../utils/i18n';
 import { isUserOnline } from '../utils/image';
 import { Avatar } from './Avatar';
@@ -87,6 +89,17 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
       .filter((item): item is { friendship: Friendship; user: UserPublic } => Boolean(item.user));
   }, [friendships, currentUser.uid, userMap]);
 
+  const myFriendIds = useMemo(() => {
+    const s = new Set<string>();
+    for (const f of friendships) {
+      if (f.status === 'accepted' && f.users.includes(currentUser.uid)) {
+        const other = f.users.find((id) => id !== currentUser.uid);
+        if (other) s.add(other);
+      }
+    }
+    return s;
+  }, [friendships, currentUser.uid]);
+
   const otherUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return allUsers.filter((u) => {
@@ -98,6 +111,29 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
       );
     });
   }, [allUsers, currentUser.uid, searchQuery]);
+
+  const suggestedPeople = useMemo(() => {
+    if (searchQuery.trim()) return [];
+    return allUsers
+      .filter((u) => {
+        if (u.uid === currentUser.uid) return false;
+        const { pairId } = getPairId(currentUser.uid, u.uid);
+        return !friendshipMap.has(pairId);
+      })
+      .map((person) => {
+        const mutual = getMutualConnectionsForUser(
+          currentUser.uid,
+          person.uid,
+          myFriendIds,
+          follows,
+          userMap
+        );
+        const score = mutual.count * 10 + (isUserOnline(person) ? 3 : 0) + (followingSet.has(person.uid) ? 2 : 0);
+        return { person, mutual, score };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8);
+  }, [allUsers, currentUser.uid, friendshipMap, myFriendIds, follows, userMap, followingSet, searchQuery]);
 
   const handleSend = async (target: UserPublic) => {
     setBusyId(target.uid);
@@ -380,7 +416,63 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
 
       {/* Discover People View */}
       {activeSubTab === 'discover' && (
-        <div className="brothers-surface border-x-0 sm:border-x rounded-none sm:rounded-3xl divide-y divide-[#E3ECFA] dark:divide-[#1E3156] overflow-hidden">
+        <div className="space-y-3">
+          {suggestedPeople.length > 0 && (
+            <section className="brothers-surface border-x-0 sm:border-x rounded-none sm:rounded-3xl p-3.5 sm:p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-[#397BDB]" />
+                  <h2 className="text-xs sm:text-sm font-extrabold text-[#101D35] dark:text-white">
+                    {t('আপনার পরিচিত হতে পারেন', 'People You May Know')}
+                  </h2>
+                </div>
+                <span className="text-[11px] font-semibold text-[#101D35]/55 dark:text-[#EAF2FF]/60 tabular-nums">
+                  {num(suggestedPeople.length)} {t('জন প্রস্তাবিত', 'Suggested')}
+                </span>
+              </div>
+
+              <div className="flex items-stretch gap-2.5 overflow-x-auto no-scrollbar pb-1">
+                {suggestedPeople.map(({ person, mutual }) => (
+                  <div
+                    key={person.uid}
+                    className="w-[152px] shrink-0 rounded-2xl bg-[#EAF2FF]/55 dark:bg-[#16243F]/80 border border-[#397BDB]/15 p-3 flex flex-col items-center text-center gap-2"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectUser(person.uid)}
+                      className="flex flex-col items-center gap-1.5 min-w-0 w-full"
+                    >
+                      <Avatar
+                        src={person.photoURL}
+                        name={person.displayName}
+                        size="lg"
+                        showOnline={isUserOnline(person)}
+                      />
+                      <p className="text-xs font-bold text-[#101D35] dark:text-white truncate w-full">
+                        {person.displayName}
+                      </p>
+                    </button>
+                    <p className="text-[11px] text-[#101D35]/60 dark:text-[#EAF2FF]/65 truncate w-full">
+                      {mutual.count > 0
+                        ? t(`${num(mutual.count)} পারস্পরিক সংযোগ`, `${num(mutual.count)} mutual`)
+                        : person.bio || t('নতুন বন্ধু', 'Suggested')}
+                    </p>
+                    <button
+                      type="button"
+                      disabled={busyId === person.uid}
+                      onClick={() => handleSend(person)}
+                      className="w-full min-h-[36px] rounded-xl bg-gradient-to-r from-[#101D35] to-[#397BDB] text-white text-xs font-semibold flex items-center justify-center gap-1"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>{t('বন্ধু যোগ', 'Add Friend')}</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          <div className="brothers-surface border-x-0 sm:border-x rounded-none sm:rounded-3xl divide-y divide-[#E3ECFA] dark:divide-[#1E3156] overflow-hidden">
           {otherUsers.length === 0 ? (
             <div className="p-8 text-center">
               <Users className="w-8 h-8 text-[#397BDB]/40 dark:text-[#8AB9FF]/40 mx-auto mb-2" />
@@ -399,6 +491,13 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               const { pairId } = getPairId(currentUser.uid, person.uid);
               const relation = friendshipMap.get(pairId);
               const isFollowing = followingSet.has(person.uid);
+              const mutual = getMutualConnectionsForUser(
+                currentUser.uid,
+                person.uid,
+                myFriendIds,
+                follows,
+                userMap
+              );
 
               return (
                 <div key={person.uid} className="p-3.5 sm:p-4 flex items-center justify-between gap-2 sm:gap-3 hover:bg-[#EAF2FF]/45 dark:hover:bg-[#16243F] transition-colors">
@@ -413,7 +512,12 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
                         {person.displayName}
                       </p>
                       <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                        {person.bio || t('BROTHERS সদস্য', 'BROTHERS member')}
+                        {mutual.count > 0
+                          ? t(
+                              `${num(mutual.count)} জন পারস্পরিক সংযোগ`,
+                              `${num(mutual.count)} mutual connections`
+                            )
+                          : person.bio || t('BROTHERS সদস্য', 'BROTHERS member')}
                       </p>
                     </div>
                   </button>
@@ -487,6 +591,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({
               );
             })
           )}
+          </div>
         </div>
       )}
     </div>

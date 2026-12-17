@@ -1,17 +1,21 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
 import {
   AlertCircle,
   Bell,
   Clapperboard,
+  Compass,
   Film,
   Hash,
   Home,
   Image as ImageIcon,
+  ImagePlus,
   Languages,
   LogOut,
   MessageCircle,
   Moon,
+  Plus,
   RefreshCw,
   Search,
   Settings,
@@ -20,15 +24,16 @@ import {
   User as UserIcon,
   UserPlus,
   Users,
+  WifiOff,
   X,
 } from 'lucide-react';
-import { motion } from 'motion/react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { AdminModerationView } from './components/AdminModerationView';
 import { AuthScreen } from './components/AuthScreen';
 import { Avatar } from './components/Avatar';
 import { ChatView } from './components/ChatView';
-import { CreatePostCard } from './components/CreatePostCard';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { ExploreView } from './components/ExploreView';
 import { FriendsView } from './components/FriendsView';
 import { NotificationsView } from './components/NotificationsView';
 import { PostCard } from './components/PostCard';
@@ -37,7 +42,7 @@ import { ReelsView } from './components/ReelsView';
 import { SettingsView } from './components/SettingsView';
 import { SplashScreen } from './components/SplashScreen';
 import { StoriesBar } from './components/StoriesBar';
-import { auth, firebaseInitError } from './firebase';
+import { auth, db, firebaseInitError } from './firebase';
 import {
   buildFallbackUserProfile,
   checkIsUserAdmin,
@@ -52,6 +57,7 @@ import {
   subscribePosts,
   subscribePublicUsers,
   subscribeSavedPostIds,
+  subscribeStories,
   subscribeUserMessages,
   subscribeVideoPosts,
   toggleSavePost,
@@ -77,6 +83,7 @@ import type {
   NavTab,
   NotificationItem,
   Post,
+  StoryItem,
   UserPublic,
 } from './types';
 import { AppPreferencesProvider, useAppPreferences } from './utils/i18n';
@@ -102,6 +109,7 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
   const [allUsers, setAllUsers] = useState<UserPublic[]>([]);
   const [posts, setPosts] = useState<Post[]>([]);
   const [videoPosts, setVideoPosts] = useState<Post[]>([]);
+  const [stories, setStories] = useState<StoryItem[]>([]);
   const [postLimit, setPostLimit] = useState(40);
   const [feedLoading, setFeedLoading] = useState(true);
   const [feedError, setFeedError] = useState('');
@@ -123,8 +131,18 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
   const [reelsSearchSeed, setReelsSearchSeed] = useState('');
   const [viewedUserId, setViewedUserId] = useState<string | null>(null);
   const [activeChatFriendId, setActiveChatFriendId] = useState<string | null>(null);
+  const [focusedPost, setFocusedPost] = useState<Post | null>(null);
+  const [initialOpenStoryId, setInitialOpenStoryId] = useState<string | null>(null);
+  const [isOnlineNetwork, setIsOnlineNetwork] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const prefersReducedMotion = useReducedMotion();
   const [quickAddBusyId, setQuickAddBusyId] = useState<string | null>(null);
-  const composerRef = useRef<HTMLFormElement | null>(null);
+  const [createTrigger, setCreateTrigger] = useState<{
+    key: number;
+    target: 'story' | 'post';
+    mode?: 'image' | 'video' | 'text';
+  } | null>(null);
   const [pendingPushChatId, setPendingPushChatId] = useState<string | null>(() => {
     try {
       const nativePending = window.__brothersPendingChatTarget;
@@ -197,6 +215,9 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
             setAllUsers([]);
             setPosts([]);
             setVideoPosts([]);
+            setStories([]);
+            setFocusedPost(null);
+            setInitialOpenStoryId(null);
             setFeedLoading(false);
             setFeedError('');
             setSyncWarning('');
@@ -259,6 +280,7 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
     }, handleSyncError);
     const unsubFriends = subscribeFriendships(firebaseUser.uid, setFriendships, handleSyncError);
     const unsubFollows = subscribeFollows(setFollows, handleSyncError);
+    const unsubStories = subscribeStories(setStories, 80, handleSyncError);
     const unsubSaved = subscribeSavedPostIds(firebaseUser.uid, setSavedPostIds, handleSyncError);
     const unsubNotifs = subscribeNotifications(firebaseUser.uid, setNotifications, handleSyncError);
     const unsubConvs = subscribeConversations(firebaseUser.uid, setConversations, handleSyncError);
@@ -268,12 +290,25 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
       unsubUsers();
       unsubFriends();
       unsubFollows();
+      unsubStories();
       unsubSaved();
       unsubNotifs();
       unsubConvs();
       unsubMessages();
     };
   }, [authReady, firebaseUser, subscriptionsRetryKey]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => setIsOnlineNetwork(true);
+    const handleOffline = () => setIsOnlineNetwork(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   useEffect(() => {
     if (!authReady || !firebaseUser) return;
@@ -648,18 +683,17 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
     }
   };
 
-  const handleAddStoryClick = () => {
-    const formEl = composerRef.current;
-    if (!formEl) return;
-    try {
-      formEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    } catch {
-      formEl.scrollIntoView();
-    }
-    const textarea = formEl.querySelector('textarea');
-    if (textarea) {
-      window.setTimeout(() => textarea.focus(), 180);
-    }
+  const openCreateEntry = (
+    target: 'story' | 'post' = 'post',
+    mode: 'image' | 'video' | 'text' = 'text'
+  ) => {
+    setViewedUserId(null);
+    setActiveTab('home');
+    setCreateTrigger((prev) => ({
+      key: (prev?.key ?? 0) + 1,
+      target,
+      mode,
+    }));
   };
 
   const handleToggleSavePost = (postId: string, currentlySaved: boolean) => {
@@ -709,6 +743,36 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
     }
     if (item.type === 'follow' && item.actorId) {
       handleOpenUserProfile(item.actorId);
+      return;
+    }
+    if ((item.type === 'story_reaction' || item.type === 'story_view') && item.postId) {
+      setViewedUserId(null);
+      setActiveTab('home');
+      setInitialOpenStoryId(item.postId);
+      return;
+    }
+    if ((item.type === 'like' || item.type === 'comment') && item.postId) {
+      const localMatch =
+        posts.find((p) => p.id === item.postId) ||
+        videoPosts.find((p) => p.id === item.postId) ||
+        null;
+      if (localMatch) {
+        setFocusedPost(localMatch);
+        return;
+      }
+      void getDoc(doc(db, 'posts', item.postId))
+        .then((snap) => {
+          if (snap.exists()) {
+            setFocusedPost({ id: snap.id, ...(snap.data() as Omit<Post, 'id'>) });
+          } else {
+            setViewedUserId(null);
+            setActiveTab('home');
+          }
+        })
+        .catch(() => {
+          setViewedUserId(null);
+          setActiveTab('home');
+        });
       return;
     }
     setViewedUserId(null);
@@ -762,15 +826,6 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
   const isMobileActiveChat =
     !viewedUserProfile && activeTab === 'chat' && Boolean(activeChatFriendId);
 
-  const hour = new Date().getHours();
-  const greetingPrefix =
-    hour < 12
-      ? t('শুভ সকাল', 'Good morning')
-      : hour < 17
-      ? t('শুভ অপরাহ্ন', 'Good afternoon')
-      : t('শুভ সন্ধ্যা', 'Good evening');
-  const firstName = currentUser.displayName.trim().split(/\s+/)[0] || currentUser.displayName;
-
   const mobileNavItems: {
     id: NavTab;
     label: string;
@@ -778,11 +833,11 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
     badgeCount: number;
   }[] = [
     { id: 'home', label: t('হোম', 'Home'), icon: Home, badgeCount: 0 },
-    { id: 'friends', label: t('বন্ধু', 'Friends'), icon: Users, badgeCount: pendingRequestCount },
     { id: 'reels', label: t('রিলস', 'Reels'), icon: Clapperboard, badgeCount: 0 },
+    { id: 'friends', label: t('বন্ধু', 'Friends'), icon: Users, badgeCount: pendingRequestCount },
     {
       id: 'notifications',
-      label: t('নোটিফিকেশন', 'Alerts'),
+      label: t('নোটিফিকেশন', 'Notifications'),
       icon: Bell,
       badgeCount: unreadNotificationsCount,
     },
@@ -796,6 +851,7 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
     badgeCount: number;
   }[] = [
     { id: 'home', label: t('হোম', 'Home'), icon: Home, badgeCount: 0 },
+    { id: 'explore', label: t('এক্সপ্লোর', 'Explore'), icon: Compass, badgeCount: 0 },
     { id: 'friends', label: t('বন্ধু', 'Friends'), icon: Users, badgeCount: pendingRequestCount },
     { id: 'reels', label: t('রিলস', 'Reels'), icon: Clapperboard, badgeCount: 0 },
     { id: 'chat', label: t('চ্যাট', 'Messages'), icon: MessageCircle, badgeCount: unreadMessagesCount },
@@ -822,7 +878,7 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
 
   return (
     <div className="min-h-screen bg-[#F4F8FF] dark:bg-[#081020] text-[#101D35] dark:text-[#F1F6FF] transition-colors overflow-x-clip">
-      {/* Compact Glass Sticky Top Header */}
+      {/* Compact Facebook-Style Glass Sticky Top Header */}
       <header className="sticky top-0 z-30 pt-safe brothers-glass-header">
         <div className="max-w-6xl mx-auto h-13 sm:h-14 px-3 sm:px-4 flex items-center justify-between gap-2">
           <button
@@ -838,7 +894,7 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
                 className="w-7 h-7 sm:w-8 sm:h-8 rounded-[10px] object-cover"
               />
             </span>
-            <span className="font-display text-[18px] sm:text-[21px] font-black uppercase tracking-[0.09em] bg-gradient-to-r from-[#101D35] via-[#397BDB] to-[#101D35] dark:from-white dark:via-[#93C0FF] dark:to-[#EAF2FF] bg-clip-text text-transparent">
+            <span className="font-display text-[19px] sm:text-[22px] font-black uppercase tracking-[0.07em] bg-gradient-to-r from-[#101D35] via-[#397BDB] to-[#101D35] dark:from-white dark:via-[#93C0FF] dark:to-[#EAF2FF] bg-clip-text text-transparent">
               BROTHERS
             </span>
           </button>
@@ -846,31 +902,20 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
+              onClick={() => openCreateEntry('post', 'text')}
+              aria-label={t('নতুন তৈরি করুন', 'Create post or story')}
+              className="min-w-[40px] min-h-[40px] rounded-full bg-[#EAF2FF]/80 dark:bg-[#16243F] hover:bg-[#397BDB] hover:text-white dark:hover:bg-[#397BDB] text-[#101D35] dark:text-[#EAF2FF] flex items-center justify-center transition-colors"
+            >
+              <Plus className="w-[19px] h-[19px] stroke-[2.5]" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => setSearchOpen(true)}
               aria-label={t('খুঁজুন', 'Search')}
-              className="min-w-[40px] min-h-[40px] rounded-full bg-[#EAF2FF]/75 dark:bg-[#16243F] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] text-[#101D35] dark:text-[#EAF2FF] hover:text-[#397BDB] flex items-center justify-center transition-colors"
+              className="min-w-[40px] min-h-[40px] rounded-full bg-[#EAF2FF]/80 dark:bg-[#16243F] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] text-[#101D35] dark:text-[#EAF2FF] hover:text-[#397BDB] flex items-center justify-center transition-colors"
             >
               <Search className="w-[18px] h-[18px]" />
-            </button>
-
-            <button
-              type="button"
-              onClick={toggleLang}
-              aria-label={t('ভাষা পরিবর্তন করুন', 'Switch language')}
-              title={t('Switch to English', 'বাংলায় দেখুন')}
-              className="hidden sm:inline-flex min-w-[40px] min-h-[40px] px-2.5 rounded-full bg-[#EAF2FF]/75 dark:bg-[#16243F] items-center justify-center gap-1 text-[11px] font-bold text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB] transition-colors"
-            >
-              <Languages className="w-3.5 h-3.5" />
-              <span>{lang === 'bn' ? 'EN' : 'বাং'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={toggleTheme}
-              aria-label={theme === 'dark' ? t('লাইট মোড', 'Light mode') : t('ডার্ক মোড', 'Dark mode')}
-              className="hidden sm:flex min-w-[40px] min-h-[40px] rounded-full bg-[#EAF2FF]/75 dark:bg-[#16243F] items-center justify-center text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB] transition-colors"
-            >
-              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
 
             <button
@@ -880,7 +925,7 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
               className={`relative min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center transition-colors ${
                 activeTab === 'notifications' && !viewedUserProfile
                   ? 'bg-[#397BDB] text-white shadow-xs'
-                  : 'bg-[#EAF2FF]/75 dark:bg-[#16243F] text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB]'
+                  : 'bg-[#EAF2FF]/80 dark:bg-[#16243F] text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB]'
               }`}
             >
               <Bell className="w-[18px] h-[18px]" />
@@ -894,11 +939,11 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
             <button
               type="button"
               onClick={() => handleTabSelect('chat')}
-              aria-label={t('মেসেঞ্জার খুলুন', 'Open Messages')}
+              aria-label={t('মেসেঞ্জার খুলুন', 'Open Messenger')}
               className={`relative min-w-[40px] min-h-[40px] rounded-full flex items-center justify-center transition-colors ${
                 activeTab === 'chat' && !viewedUserProfile
                   ? 'bg-[#397BDB] text-white shadow-xs'
-                  : 'bg-[#EAF2FF]/75 dark:bg-[#16243F] text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB]'
+                  : 'bg-[#EAF2FF]/80 dark:bg-[#16243F] text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB]'
               }`}
             >
               <MessageCircle className="w-[18px] h-[18px]" />
@@ -911,12 +956,32 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
 
             <button
               type="button"
+              onClick={toggleLang}
+              aria-label={t('ভাষা পরিবর্তন করুন', 'Switch language')}
+              title={t('Switch to English', 'বাংলায় দেখুন')}
+              className="hidden sm:inline-flex min-w-[40px] min-h-[40px] px-2.5 rounded-full bg-[#EAF2FF]/80 dark:bg-[#16243F] items-center justify-center gap-1 text-[11px] font-bold text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB] transition-colors"
+            >
+              <Languages className="w-3.5 h-3.5" />
+              <span>{lang === 'bn' ? 'EN' : 'বাং'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={theme === 'dark' ? t('লাইট মোড', 'Light mode') : t('ডার্ক মোড', 'Dark mode')}
+              className="hidden sm:flex min-w-[40px] min-h-[40px] rounded-full bg-[#EAF2FF]/80 dark:bg-[#16243F] items-center justify-center text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB] transition-colors"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
               onClick={() => handleTabSelect('settings')}
               aria-label={t('সেটিংস ও নিরাপত্তা', 'Settings & Security')}
-              className={`hidden sm:flex min-w-[40px] min-h-[40px] rounded-full items-center justify-center transition-colors ${
+              className={`hidden md:flex min-w-[40px] min-h-[40px] rounded-full items-center justify-center transition-colors ${
                 activeTab === 'settings' && !viewedUserProfile
                   ? 'bg-[#397BDB] text-white shadow-xs'
-                  : 'bg-[#EAF2FF]/75 dark:bg-[#16243F] text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB]'
+                  : 'bg-[#EAF2FF]/80 dark:bg-[#16243F] text-[#101D35] dark:text-[#EAF2FF] hover:bg-[#EAF2FF] dark:hover:bg-[#1E3154] hover:text-[#397BDB]'
               }`}
             >
               <Settings className="w-[18px] h-[18px]" />
@@ -925,7 +990,7 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
             <button
               type="button"
               onClick={() => handleTabSelect('profile')}
-              className={`flex items-center gap-2 min-w-[40px] min-h-[40px] sm:pl-1 sm:pr-2.5 rounded-full transition-colors ${
+              className={`hidden md:flex items-center gap-2 min-w-[40px] min-h-[40px] pl-1 pr-2.5 rounded-full transition-colors ${
                 activeTab === 'profile' && !viewedUserProfile
                   ? 'ring-2 ring-[#397BDB]'
                   : 'hover:bg-[#EAF2FF]/75 dark:hover:bg-[#16243F]'
@@ -933,7 +998,7 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
               aria-label={t('প্রোফাইল খুলুন', 'Open Profile')}
             >
               <Avatar src={currentUser.photoURL} name={currentUser.displayName} size="sm" />
-              <span className="hidden sm:inline text-xs font-semibold text-[#101D35] dark:text-[#EAF2FF] max-w-[120px] truncate">
+              <span className="text-xs font-semibold text-[#101D35] dark:text-[#EAF2FF] max-w-[110px] truncate">
                 {currentUser.displayName}
               </span>
             </button>
@@ -1155,7 +1220,7 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
         className={`max-w-6xl mx-auto px-0 sm:px-4 overflow-x-clip ${
           isMobileActiveChat
             ? 'pt-0 sm:pt-4 pb-[calc(14px+env(safe-area-inset-bottom,0px))] lg:pb-10'
-            : 'pt-2 sm:pt-4 pb-[calc(92px+env(safe-area-inset-bottom,0px))] lg:pb-10'
+            : 'pt-1.5 sm:pt-4 pb-[calc(74px+env(safe-area-inset-bottom,0px))] lg:pb-10'
         }`}
       >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -1236,6 +1301,18 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
 
           {/* Center Feed / Active View */}
           <section className="lg:col-span-6 space-y-2.5 sm:space-y-4 min-w-0">
+            {!isOnlineNetwork && (
+              <div className="mx-3 sm:mx-0 px-3.5 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-xs font-semibold flex items-center gap-2">
+                <WifiOff className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                <span>
+                  {t(
+                    'ইন্টারনেট সংযোগ বিচ্ছিন্ন রয়েছে। সংযোগ ফিরে এলে ডেটা স্বয়ংক্রিয়ভাবে সিঙ্ক হবে।',
+                    'You are offline. Changes will sync automatically once reconnected.'
+                  )}
+                </span>
+              </div>
+            )}
+
             {syncWarning && (
               <div className="mx-3 sm:mx-0 px-3.5 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 text-xs flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
@@ -1266,6 +1343,15 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
               </div>
             )}
 
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={viewedUserProfile ? `profile_${viewedUserProfile.uid}` : activeTab}
+                initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={prefersReducedMotion ? undefined : { opacity: 0, y: -4 }}
+                transition={{ duration: 0.16, ease: 'easeOut' }}
+                className="space-y-2.5 sm:space-y-4"
+              >
             {viewedUserProfile ? (
               <ProfileView
                 profileUser={viewedUserProfile}
@@ -1286,60 +1372,45 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
               />
             ) : activeTab === 'home' ? (
               <>
-                {/* Personalized Welcome Banner */}
-                <div className="brothers-surface rounded-none sm:rounded-2xl border-x-0 sm:border-x px-4 py-3.5 bg-gradient-to-r from-[#EAF2FF]/90 via-white to-[#EAF2FF]/65 dark:from-[#101D35] dark:via-[#0F1A2E] dark:to-[#16243F]">
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#397BDB] dark:text-[#8AB9FF]">
-                        {greetingPrefix}
-                      </p>
-                      <h1 className="text-base sm:text-lg font-extrabold tracking-tight text-[#101D35] dark:text-white truncate">
-                        {t(`স্বাগতম, ${firstName}`, `Welcome back, ${firstName}`)}
-                      </h1>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleTabSelect('reels')}
-                        className="inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-xl bg-[#397BDB] hover:bg-[#2F6AC2] text-white text-xs font-semibold shadow-xs transition-colors"
-                      >
-                        <Clapperboard className="w-3.5 h-3.5" />
-                        <span>{t('রিলস', 'Reels')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleTabSelect('chat')}
-                        className="inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-xl bg-white dark:bg-[#16243F] border border-[#101D35]/10 dark:border-white/12 text-[#101D35] dark:text-[#EAF2FF] hover:border-[#397BDB] text-xs font-semibold transition-colors"
-                      >
-                        <MessageCircle className="w-3.5 h-3.5 text-[#397BDB]" />
-                        <span className="hidden xs:inline sm:inline">{t('চ্যাট', 'Chat')}</span>
-                        {unreadMessagesCount > 0 && (
-                          <span className="px-1.5 py-0.5 rounded-md bg-[#EAF2FF] dark:bg-[#397BDB]/25 text-[#397BDB] dark:text-[#8AB9FF] text-[10px] font-bold tabular-nums">
-                            {num(unreadMessagesCount)}
-                          </span>
-                        )}
-                      </button>
-                    </div>
-                  </div>
+                {/* Compact Facebook-Style Quick Post Entry Row */}
+                <div className="brothers-surface rounded-none sm:rounded-2xl border-x-0 sm:border-x px-3.5 py-2.5 flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => handleTabSelect('profile')}
+                    aria-label={t('প্রোফাইল দেখুন', 'Open Profile')}
+                    className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#397BDB]"
+                  >
+                    <Avatar src={currentUser.photoURL} name={currentUser.displayName} size="md" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openCreateEntry('post', 'text')}
+                    className="flex-1 min-w-0 min-h-[40px] px-4 rounded-full bg-[#F2F6FC] dark:bg-[#16243F] hover:bg-[#E7EFFB] dark:hover:bg-[#1D2F52] border border-[#101D35]/8 dark:border-white/10 text-left text-sm text-[#101D35]/65 dark:text-[#EAF2FF]/75 truncate transition-colors"
+                  >
+                    {t('আপনার মনে কী আছে?', "What's on your mind?")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openCreateEntry('post', 'image')}
+                    aria-label={t('ছবি পোস্ট করুন', 'Create photo post')}
+                    className="min-w-[40px] min-h-[40px] rounded-full hover:bg-[#EAF2FF] dark:hover:bg-[#16243F] text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 transition-colors"
+                  >
+                    <ImagePlus className="w-5 h-5" />
+                  </button>
                 </div>
 
-                {/* Stories Bar */}
+                {/* Facebook-Style Horizontal Stories Bar */}
                 <StoriesBar
                   currentUser={currentUser}
-                  posts={posts}
+                  stories={stories}
                   allUsersMap={allUsersMap}
                   friendIds={acceptedFriendIds}
                   followingIds={followingIds}
-                  onAddStoryClick={handleAddStoryClick}
+                  isAdmin={isAdmin}
+                  initialOpenStoryId={initialOpenStoryId}
+                  onClearInitialStory={() => setInitialOpenStoryId(null)}
+                  externalCreateTrigger={createTrigger}
                   onAuthorClick={handleOpenUserProfile}
-                />
-
-                {/* Post Composer */}
-                <CreatePostCard
-                  currentUser={currentUser}
-                  onProfileClick={() => handleTabSelect('profile')}
-                  composerRef={composerRef}
                 />
 
                 {/* Active Feed Search Filter Notice */}
@@ -1360,11 +1431,21 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
                   </div>
                 )}
 
-                {/* Feed Filter Strip */}
+                {/* Feed Filter Strip + Mobile Explore Shortcut */}
                 <div className="flex items-center justify-between gap-2 px-3 sm:px-0.5">
-                  <h2 className="text-sm sm:text-base font-extrabold tracking-tight text-[#101D35] dark:text-white shrink-0">
-                    {t('ফিড', 'Feed')}
-                  </h2>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <h2 className="text-sm sm:text-base font-extrabold tracking-tight text-[#101D35] dark:text-white">
+                      {t('ফিড', 'Feed')}
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => handleTabSelect('explore')}
+                      className="lg:hidden inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold text-[#397BDB] dark:text-[#8AB9FF] hover:bg-[#EAF2FF] dark:hover:bg-[#16243F] transition-colors"
+                    >
+                      <Compass className="w-3.5 h-3.5" />
+                      <span>{t('এক্সপ্লোর', 'Explore')}</span>
+                    </button>
+                  </div>
                   <div className="flex items-center gap-1 p-1 brothers-surface rounded-xl overflow-x-auto no-scrollbar max-w-full">
                     {feedFilterTabs.map((tab) => {
                       const TabIcon = tab.icon;
@@ -1445,12 +1526,12 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
                         ? t('অন্য কীওয়ার্ড লিখে আবার চেষ্টা করুন।', 'Try clearing or changing your search keyword.')
                         : feedFilter === 'friends'
                         ? t(
-                            'নতুন বন্ধু যোগ করুন অথবা ওপরের বক্সে আপনার প্রথম পোস্ট লিখুন।',
-                            'Add friends or write your first post above.'
+                            'নতুন বন্ধু যোগ করুন অথবা স্টোরির + বাটন থেকে আপনার প্রথম পোস্ট শেয়ার করুন।',
+                            'Add friends or tap the + button in Stories to create a post.'
                           )
                         : t(
-                            'ওপরের বক্সে লেখা, ছবি বা ভিডিও দিয়ে প্রথম পোস্টটি শেয়ার করুন!',
-                            'Share your first text, photo, or video post above!'
+                            'স্টোরির + বাটন থেকে স্টোরি, ছবি বা ভিডিও পোস্ট শেয়ার করুন!',
+                            'Tap the + button in Stories to share a story, photo, or video post!'
                           )}
                     </p>
                   </div>
@@ -1485,6 +1566,22 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
                   </div>
                 )}
               </>
+            ) : activeTab === 'explore' ? (
+              <ExploreView
+                currentUser={currentUser}
+                posts={posts}
+                videoPosts={videoPosts}
+                allUsers={allUsers}
+                allUsersMap={allUsersMap}
+                friendships={friendships}
+                follows={follows}
+                savedPostIds={savedPostIds}
+                isAdmin={isAdmin}
+                onToggleSave={handleToggleSavePost}
+                onAuthorClick={handleOpenUserProfile}
+                onOpenReelsWithTag={(q) => handleHashtagClick(q)}
+                onHashtagFilter={(tag) => setFeedSearchQuery(`#${tag}`)}
+              />
             ) : activeTab === 'reels' ? (
               <ReelsView
                 currentUser={currentUser}
@@ -1569,6 +1666,8 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
                 onPostDeleted={handlePostDeleted}
               />
             )}
+              </motion.div>
+            </AnimatePresence>
           </section>
 
           {/* Desktop Right Community & Friend Suggestions Rail */}
@@ -1628,13 +1727,13 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
         </div>
       </main>
 
-      {/* Mobile Floating 5-Tab Bottom Navigation Dock */}
+      {/* Mobile Fixed 5-Tab Bottom Navigation */}
       {!isMobileActiveChat && (
         <nav
           aria-label={t('মূল নেভিগেশন', 'Main navigation')}
-          className="lg:hidden fixed bottom-2.5 inset-x-3 z-40 pb-safe pointer-events-none"
+          className="lg:hidden fixed bottom-0 inset-x-0 z-40 pb-safe bg-white/95 dark:bg-[#0F1A2E]/95 backdrop-blur-lg border-t border-[#101D35]/10 dark:border-white/10 shadow-[0_-4px_20px_-8px_rgba(16,29,53,0.12)]"
         >
-          <div className="pointer-events-auto max-w-md mx-auto brothers-floating-dock rounded-2xl px-1.5 py-1 grid grid-cols-5 items-center">
+          <div className="max-w-lg mx-auto h-14 px-1 grid grid-cols-5 items-stretch">
             {mobileNavItems.map((item) => {
               const Icon = item.icon;
               const isActive = !viewedUserProfile && activeTab === item.id;
@@ -1643,7 +1742,7 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
                   key={item.id}
                   type="button"
                   onClick={() => handleTabSelect(item.id)}
-                  className={`relative flex flex-col items-center justify-center min-h-[48px] min-w-0 px-1 rounded-xl transition-colors ${
+                  className={`relative flex flex-col items-center justify-center min-w-0 px-1 transition-colors ${
                     isActive
                       ? 'text-[#397BDB] dark:text-[#8AB9FF]'
                       : 'text-[#101D35]/60 dark:text-[#EAF2FF]/60 hover:text-[#101D35] dark:hover:text-white'
@@ -1651,14 +1750,14 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
                 >
                   {isActive && (
                     <motion.span
-                      layoutId="brothers-mobile-dock-pill"
-                      transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                      layoutId="brothers-mobile-nav-indicator"
+                      transition={{ type: 'spring', stiffness: 450, damping: 34 }}
                       aria-hidden="true"
-                      className="absolute inset-0 rounded-xl bg-[#EAF2FF] dark:bg-[#16243F] border border-[#397BDB]/25"
+                      className="absolute top-0 inset-x-3 h-[2.5px] rounded-b-full bg-[#397BDB]"
                     />
                   )}
-                  <div className="relative z-10">
-                    <Icon className="w-[20px] h-[20px]" />
+                  <div className="relative">
+                    <Icon className="w-[21px] h-[21px]" />
                     {item.badgeCount > 0 && (
                       <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums ring-2 ring-white dark:ring-[#0F1A2E]">
                         {num(item.badgeCount)}
@@ -1666,9 +1765,9 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
                     )}
                   </div>
                   <span
-                    className={`relative z-10 text-[10px] leading-tight mt-0.5 truncate max-w-full ${
+                    className={`text-[10px] leading-tight mt-0.5 truncate max-w-full ${
                       isActive
-                        ? 'font-bold text-[#101D35] dark:text-white'
+                        ? 'font-bold text-[#397BDB] dark:text-[#8AB9FF]'
                         : 'font-medium text-[#101D35]/65 dark:text-[#EAF2FF]/65'
                     }`}
                   >
@@ -1680,6 +1779,62 @@ function BrothersApp({ splashActive, onAuthReady }: BrothersAppProps) {
           </div>
         </nav>
       )}
+
+      {/* Focused Post Detail Modal (Smart Notification Deep-Link Target) */}
+      <AnimatePresence>
+        {focusedPost && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setFocusedPost(null)}
+            className="fixed inset-0 z-50 bg-[#081020]/75 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('পোস্ট বিস্তারিত', 'Post details')}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-xl max-h-[90dvh] overflow-y-auto rounded-2xl shadow-2xl relative"
+            >
+              <div className="sticky top-0 z-20 flex items-center justify-between px-4 py-2.5 bg-[#0F1A2E] text-white border-b border-white/10">
+                <span className="text-xs font-bold uppercase tracking-wide">
+                  {t('পোস্ট বিস্তারিত', 'Post Details')}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setFocusedPost(null)}
+                  aria-label={t('বন্ধ করুন', 'Close')}
+                  className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <PostCard
+                post={posts.find((p) => p.id === focusedPost.id) || focusedPost}
+                currentUser={currentUser}
+                authorProfile={allUsersMap.get(focusedPost.authorId)}
+                isSaved={savedPostIds.has(focusedPost.id)}
+                isAdmin={isAdmin}
+                defaultShowComments={true}
+                onToggleSave={handleToggleSavePost}
+                onAuthorClick={(uid) => {
+                  setFocusedPost(null);
+                  handleOpenUserProfile(uid);
+                }}
+                onHashtagClick={(tag) => {
+                  setFocusedPost(null);
+                  handleHashtagClick(tag);
+                }}
+                onPostDeleted={(pid) => {
+                  handlePostDeleted(pid);
+                  setFocusedPost(null);
+                }}
+              />
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

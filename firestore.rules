@@ -72,6 +72,24 @@ service cloud.firestore {
         );
     }
 
+    function onlySelfStoryReactionChanged(afterData, beforeData) {
+      return ('reactions' in afterData)
+        && afterData.reactions is map
+        && afterData.reactions.size() <= 500
+        && (
+          (!('reactions' in beforeData) && afterData.reactions.keys().hasOnly([request.auth.uid]))
+          ||
+          (('reactions' in beforeData) && beforeData.reactions is map
+            && afterData.reactions.diff(beforeData.reactions).affectedKeys().hasOnly([request.auth.uid]))
+        )
+        && (
+          !(request.auth.uid in afterData.reactions)
+          || (afterData.reactions[request.auth.uid] is string
+            && afterData.reactions[request.auth.uid].size() >= 1
+            && afterData.reactions[request.auth.uid].size() <= 16)
+        );
+    }
+
     // --- Validation Blueprints ---
     function isValidUserPublic(data, userId) {
       return data.uid is string
@@ -139,6 +157,10 @@ service cloud.firestore {
           data.mediaType is string
           && (data.mediaType == 'text' || data.mediaType == 'image' || data.mediaType == 'video')
         ))
+        && (!('backgroundStyle' in data) || (
+          data.backgroundStyle is string
+          && data.backgroundStyle in ['none', 'navy-royal', 'ocean-ice', 'sunset-glow', 'emerald-teal', 'crimson-rose', 'royal-gold']
+        ))
         && (!('isReel' in data) || data.isReel is bool)
         && (!('hashtags' in data) || (data.hashtags is list && data.hashtags.size() <= 15))
         && (data.text.size() > 0 || data.imageURL.size() > 0 || ('videoURL' in data && data.videoURL.size() > 0))
@@ -150,9 +172,56 @@ service cloud.firestore {
         && data.commentsCount is int
         && data.commentsCount >= 0
         && (!('sharesCount' in data) || (data.sharesCount is int && data.sharesCount >= 0))
+        && (!('viewsCount' in data) || (data.viewsCount is int && data.viewsCount >= 0))
         && (!('lastCommentId' in data) || (data.lastCommentId is string && data.lastCommentId.size() <= 128))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidStory(data) {
+      return data.authorId is string
+        && isValidId(data.authorId)
+        && data.authorName is string
+        && data.authorName.size() >= 1
+        && data.authorName.size() <= 60
+        && data.authorPhoto is string
+        && data.authorPhoto.size() <= 450000
+        && data.mediaType is string
+        && data.mediaType in ['image', 'video', 'text']
+        && data.mediaURL is string
+        && data.mediaURL.size() <= 500000
+        && (data.mediaType != 'video' || data.mediaURL.matches('^https://.*'))
+        && (!('videoThumbURL' in data) || (data.videoThumbURL is string && data.videoThumbURL.size() <= 150000))
+        && data.caption is string
+        && data.caption.size() <= 300
+        && (!('backgroundStyle' in data) || (
+          data.backgroundStyle is string
+          && data.backgroundStyle in ['none', 'navy-royal', 'ocean-ice', 'sunset-glow', 'emerald-teal', 'crimson-rose', 'royal-gold']
+        ))
+        && (data.mediaURL.size() > 0 || data.caption.size() > 0)
+        && data.visibility is string
+        && data.visibility == 'public'
+        && (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 500))
+        && data.viewsCount is int
+        && data.viewsCount >= 0
+        && data.createdAt is timestamp
+        && data.expiresAt is timestamp;
+    }
+
+    function isValidStoryView(data, storyId, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.storyId is string
+        && data.storyId == storyId
+        && isValidId(data.storyId)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 60
+        && data.photoURL is string
+        && data.photoURL.size() <= 450000
+        && data.viewedAt is timestamp;
     }
 
     function isValidLike(data, postId, userId) {
@@ -219,7 +288,7 @@ service cloud.firestore {
         && data.actorPhoto is string
         && data.actorPhoto.size() <= 450000
         && data.type is string
-        && (data.type == 'like' || data.type == 'comment' || data.type == 'friend_request' || data.type == 'friend_accept' || data.type == 'follow')
+        && data.type in ['like', 'comment', 'friend_request', 'friend_accept', 'follow', 'story_reaction', 'story_view']
         && data.postId is string
         && data.postId.size() <= 128
         && data.message is string
@@ -514,12 +583,13 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && isValidId(postId)
         && incoming().keys().hasAll(['authorId', 'authorName', 'authorPhoto', 'text', 'imageURL', 'visibility', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['authorId', 'authorName', 'authorPhoto', 'text', 'hashtags', 'imageURL', 'videoURL', 'videoThumbURL', 'mediaType', 'isReel', 'visibility', 'likesCount', 'commentsCount', 'sharesCount', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['authorId', 'authorName', 'authorPhoto', 'text', 'hashtags', 'imageURL', 'videoURL', 'videoThumbURL', 'mediaType', 'backgroundStyle', 'isReel', 'visibility', 'likesCount', 'commentsCount', 'sharesCount', 'viewsCount', 'createdAt', 'updatedAt'])
         && isValidPost(incoming())
         && incoming().authorId == request.auth.uid
         && incoming().likesCount == 0
         && incoming().commentsCount == 0
         && (!('sharesCount' in incoming()) || incoming().sharesCount == 0)
+        && (!('viewsCount' in incoming()) || incoming().viewsCount == 0)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/users/$(request.auth.uid));
@@ -536,7 +606,7 @@ service cloud.firestore {
             && incoming().likesCount == existing().likesCount
             && incoming().commentsCount == existing().commentsCount
             && incoming().updatedAt == request.time
-            && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'hashtags', 'imageURL', 'videoURL', 'videoThumbURL', 'mediaType', 'isReel', 'authorName', 'authorPhoto', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'hashtags', 'imageURL', 'videoURL', 'videoThumbURL', 'mediaType', 'backgroundStyle', 'isReel', 'authorName', 'authorPhoto', 'updatedAt'])
           )
           ||
           (
@@ -572,6 +642,14 @@ service cloud.firestore {
             && (
               (!('sharesCount' in existing()) && incoming().sharesCount == 1)
               || ('sharesCount' in existing() && incoming().sharesCount == existing().sharesCount + 1)
+            )
+          )
+          ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['viewsCount'])
+            && (
+              (!('viewsCount' in existing()) && incoming().viewsCount == 1)
+              || ('viewsCount' in existing() && incoming().viewsCount == existing().viewsCount + 1)
             )
           )
           ||
@@ -641,11 +719,95 @@ service cloud.firestore {
         allow update: if false;
 
         allow delete: if isSignedIn()
-          && isValidId(postId)
           && isValidId(commentId)
+          && isValidId(postId)
           && resource != null
           && existing().authorId is string
           && (existing().authorId == request.auth.uid || isAdmin());
+      }
+    }
+
+    // 3c. Persistent 24-Hour Stories
+    match /stories/{storyId} {
+      allow get: if isSignedIn() && isValidId(storyId);
+      allow list: if isSignedIn() && existing().visibility == 'public';
+
+      allow create: if isSignedIn()
+        && isValidId(storyId)
+        && incoming().keys().hasAll(['authorId', 'authorName', 'authorPhoto', 'mediaType', 'mediaURL', 'caption', 'visibility', 'viewsCount', 'createdAt', 'expiresAt'])
+        && incoming().keys().hasOnly(['authorId', 'authorName', 'authorPhoto', 'mediaType', 'mediaURL', 'videoThumbURL', 'caption', 'backgroundStyle', 'visibility', 'reactions', 'viewsCount', 'createdAt', 'expiresAt'])
+        && isValidStory(incoming())
+        && incoming().authorId == request.auth.uid
+        && incoming().viewsCount == 0
+        && (!('reactions' in incoming()) || incoming().reactions.size() == 0)
+        && incoming().createdAt == request.time
+        && incoming().expiresAt > request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+
+      allow update: if isSignedIn()
+        && isValidId(storyId)
+        && isValidStory(incoming())
+        && incoming().authorId == existing().authorId
+        && incoming().createdAt == existing().createdAt
+        && incoming().expiresAt == existing().expiresAt
+        && incoming().visibility == existing().visibility
+        && (
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['reactions'])
+            && onlySelfStoryReactionChanged(incoming(), existing())
+          )
+          ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['viewsCount'])
+            && incoming().viewsCount == existing().viewsCount + 1
+            && !exists(/databases/$(database)/documents/stories/$(storyId)/views/$(request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/stories/$(storyId)/views/$(request.auth.uid))
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && isValidId(storyId)
+        && resource != null
+        && existing().authorId is string
+        && (existing().authorId == request.auth.uid || isAdmin());
+
+      match /views/{userId} {
+        allow get: if isSignedIn()
+          && isValidId(storyId)
+          && isValidId(userId)
+          && (
+            isOwner(userId)
+            || (
+              exists(/databases/$(database)/documents/stories/$(storyId))
+              && get(/databases/$(database)/documents/stories/$(storyId)).data.authorId == request.auth.uid
+            )
+          );
+
+        allow list: if isSignedIn()
+          && isValidId(storyId)
+          && exists(/databases/$(database)/documents/stories/$(storyId))
+          && get(/databases/$(database)/documents/stories/$(storyId)).data.authorId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(storyId)
+          && isValidId(userId)
+          && incoming().keys().hasAll(['userId', 'storyId', 'displayName', 'photoURL', 'viewedAt'])
+          && incoming().keys().hasOnly(['userId', 'storyId', 'displayName', 'photoURL', 'viewedAt'])
+          && isValidStoryView(incoming(), storyId, userId)
+          && incoming().viewedAt == request.time
+          && exists(/databases/$(database)/documents/stories/$(storyId));
+
+        allow update: if false;
+        allow delete: if isSignedIn()
+          && isValidId(storyId)
+          && isValidId(userId)
+          && (
+            (
+              exists(/databases/$(database)/documents/stories/$(storyId))
+              && get(/databases/$(database)/documents/stories/$(storyId)).data.authorId == request.auth.uid
+            )
+            || isAdmin()
+          );
       }
     }
 

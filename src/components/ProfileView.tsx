@@ -2,12 +2,14 @@ import React, { useMemo, useRef, useState } from 'react';
 import { sendEmailVerification, signOut, updateProfile } from 'firebase/auth';
 import {
   ArrowLeft,
+  Award,
   Bookmark,
   Camera,
   Check,
   Edit3,
   Film,
   Flag,
+  Flame,
   Globe,
   Image as ImageIcon,
   Lock,
@@ -16,6 +18,8 @@ import {
   MessageCircle,
   Play,
   Settings,
+  Star,
+  Trophy,
   UserCheck,
   UserMinus,
   UserPlus,
@@ -32,6 +36,7 @@ import {
   updateUserProfile,
 } from '../services/brothersApi';
 import type { FollowEdge, Friendship, Post, UserPublic } from '../types';
+import { computeUserAchievements } from '../utils/achievements';
 import { useAppPreferences } from '../utils/i18n';
 import { compressImageFile, COVER_PRESETS, isUserOnline } from '../utils/image';
 import { Avatar, ResilientImage } from './Avatar';
@@ -163,6 +168,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     !isAdmin &&
     profileUser.privacyMode === 'friends' &&
     relation?.status !== 'accepted';
+
+  const achievements = useMemo(
+    () =>
+      computeUserAchievements({
+        userId: profileUser.uid,
+        posts,
+        friendships,
+        follows,
+      }),
+    [profileUser.uid, posts, friendships, follows]
+  );
 
   const openEditor = () => {
     setEditName(profileUser.displayName);
@@ -607,6 +623,68 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </p>
               </button>
             )}
+          </div>
+
+          {/* Member Achievements & Badges */}
+          <div className="mt-3.5 pt-3.5 border-t border-[#101D35]/8 dark:border-white/8">
+            <div className="flex items-center justify-between gap-2 mb-2.5">
+              <div className="flex items-center gap-1.5">
+                <Trophy className="w-4 h-4 text-[#397BDB]" />
+                <span className="text-xs font-extrabold text-[#101D35] dark:text-white">
+                  {t('সদস্য ব্যাজ ও অর্জন', 'Achievements & Badges')}
+                </span>
+              </div>
+              <span className="text-[11px] font-semibold text-[#397BDB] dark:text-[#7BB2FF] tabular-nums">
+                {num(achievements.filter((b) => b.earned).length)}/{num(achievements.length)}{' '}
+                {t('অর্জিত', 'Earned')}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {achievements.map((badge) => {
+                const Icon =
+                  badge.id === 'active_member'
+                    ? Flame
+                    : badge.id === 'top_creator'
+                    ? Award
+                    : badge.id === 'popular_member'
+                    ? Star
+                    : Trophy;
+                return (
+                  <div
+                    key={badge.id}
+                    className={`rounded-2xl p-2.5 border transition-colors ${
+                      badge.earned
+                        ? 'bg-[#EAF2FF]/80 dark:bg-[#16243F] border-[#397BDB]/35'
+                        : 'bg-slate-50/75 dark:bg-[#0B1426] border-slate-200/70 dark:border-white/8 opacity-75'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1.5 mb-1">
+                      <span
+                        className={`w-7 h-7 rounded-xl flex items-center justify-center shrink-0 ${
+                          badge.earned
+                            ? 'bg-gradient-to-br from-[#101D35] to-[#397BDB] text-white shadow-xs'
+                            : 'bg-slate-200/75 dark:bg-[#16243F] text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                      </span>
+                      <span className="text-[10px] font-bold tabular-nums text-[#101D35]/65 dark:text-[#EAF2FF]/70">
+                        {badge.earned
+                          ? t('অর্জিত', 'Unlocked')
+                          : `${num(badge.progress)}/${num(badge.target)}`}
+                      </span>
+                    </div>
+                    <p className="text-xs font-bold text-[#101D35] dark:text-white truncate">
+                      {t(badge.titleBn, badge.titleEn)}
+                    </p>
+                    <p className="text-[10px] text-[#101D35]/60 dark:text-[#EAF2FF]/60 line-clamp-2 mt-0.5 leading-snug">
+                      {t(badge.descriptionBn, badge.descriptionEn)}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
           {errorMsg && !editing && (

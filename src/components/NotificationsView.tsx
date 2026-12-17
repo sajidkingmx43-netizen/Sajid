@@ -5,6 +5,7 @@ import {
   BellOff,
   BellRing,
   CheckCheck,
+  Eye,
   Heart,
   MessageCircle,
   Sparkles,
@@ -40,6 +41,8 @@ const ICON_MAP: Record<NotificationType, React.ReactNode> = {
   friend_request: <UserPlus className="w-4 h-4 text-[#101D35] dark:text-[#8AB9FF]" />,
   friend_accept: <UserCheck className="w-4 h-4 text-[#397BDB] dark:text-[#8AB9FF]" />,
   follow: <Sparkles className="w-4 h-4 text-[#397BDB] dark:text-[#8AB9FF]" />,
+  story_reaction: <Sparkles className="w-4 h-4 text-rose-500" />,
+  story_view: <Eye className="w-4 h-4 text-[#397BDB] dark:text-[#8AB9FF]" />,
 };
 
 export const NotificationsView: React.FC<NotificationsViewProps> = ({
@@ -60,7 +63,13 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
 
   const filteredNotifications = useMemo(() => {
     if (filterTab === 'interactions') {
-      return notifications.filter((n) => n.type === 'like' || n.type === 'comment');
+      return notifications.filter(
+        (n) =>
+          n.type === 'like' ||
+          n.type === 'comment' ||
+          n.type === 'story_reaction' ||
+          n.type === 'story_view'
+      );
     }
     if (filterTab === 'connections') {
       return notifications.filter(

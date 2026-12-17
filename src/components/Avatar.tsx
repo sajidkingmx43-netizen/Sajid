@@ -7,6 +7,7 @@ interface AvatarProps {
   name: string;
   size?: 'sm' | 'md' | 'lg' | 'xl';
   className?: string;
+  showOnline?: boolean;
 }
 
 const SIZE_CLASSES: Record<NonNullable<AvatarProps['size']>, string> = {
@@ -16,11 +17,19 @@ const SIZE_CLASSES: Record<NonNullable<AvatarProps['size']>, string> = {
   xl: 'w-24 h-24 text-2xl',
 };
 
+const ONLINE_DOT_CLASSES: Record<NonNullable<AvatarProps['size']>, string> = {
+  sm: 'w-2.5 h-2.5 border-[1.5px]',
+  md: 'w-3 h-3 border-2',
+  lg: 'w-3.5 h-3.5 border-2',
+  xl: 'w-4 h-4 border-2',
+};
+
 export const Avatar: React.FC<AvatarProps> = ({
   src,
   name,
   size = 'md',
   className = '',
+  showOnline = false,
 }) => {
   const [imgError, setImgError] = useState(false);
 
@@ -32,19 +41,27 @@ export const Avatar: React.FC<AvatarProps> = ({
   const showImage = Boolean(src && !imgError);
 
   return (
-    <div
-      className={`relative shrink-0 rounded-full overflow-hidden bg-gradient-to-br from-[#397BDB] to-[#101D35] text-white font-display font-bold flex items-center justify-center select-none ring-1 ring-[#101D35]/10 dark:ring-white/10 ${SIZE_CLASSES[size]} ${className}`}
-    >
-      {showImage ? (
-        <img
-          src={src}
-          alt={name}
-          referrerPolicy="no-referrer"
-          onError={() => setImgError(true)}
-          className="w-full h-full object-cover"
+    <div className={`relative shrink-0 ${SIZE_CLASSES[size]} ${className}`}>
+      <div
+        className="w-full h-full rounded-full overflow-hidden bg-gradient-to-br from-[#397BDB] to-[#101D35] text-white font-display font-bold flex items-center justify-center select-none ring-1 ring-[#101D35]/10 dark:ring-white/10"
+      >
+        {showImage ? (
+          <img
+            src={src}
+            alt={name}
+            referrerPolicy="no-referrer"
+            onError={() => setImgError(true)}
+            className="w-full h-full object-cover"
+          />
+        ) : (
+          <span>{initial}</span>
+        )}
+      </div>
+      {showOnline && (
+        <span
+          aria-hidden="true"
+          className={`absolute bottom-0 right-0 rounded-full bg-emerald-500 border-white dark:border-[#101D35] shadow-xs ${ONLINE_DOT_CLASSES[size]}`}
         />
-      ) : (
-        <span>{initial}</span>
       )}
     </div>
   );

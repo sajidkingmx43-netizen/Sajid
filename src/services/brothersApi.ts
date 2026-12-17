@@ -13,6 +13,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   where,
   writeBatch,
@@ -47,10 +48,14 @@ import type {
   MediaType,
   NotificationItem,
   Post,
+  PostBackgroundStyle,
   PostComment,
   ReactionType,
   ReplyPreview,
   SafetyReport,
+  StoryItem,
+  StoryMediaType,
+  StoryViewEntry,
   UserPublic,
 } from '../types';
 import { compressImageToAssets, COVER_PRESETS } from '../utils/image';
@@ -348,6 +353,7 @@ export async function createPost(
     videoURL?: string;
     videoThumbURL?: string;
     isReel?: boolean;
+    backgroundStyle?: PostBackgroundStyle;
   }
 ): Promise<void> {
   const path = 'posts';
@@ -383,6 +389,10 @@ export async function createPost(
     ? 'image'
     : 'text';
   const hashtags = extractHashtags(safeText);
+  const backgroundStyle: PostBackgroundStyle =
+    mediaType === 'text' && options?.backgroundStyle && options.backgroundStyle !== 'none'
+      ? options.backgroundStyle
+      : 'none';
 
   try {
     await setDoc(postRef, {
@@ -400,10 +410,12 @@ export async function createPost(
           }
         : {}),
       mediaType,
+      ...(backgroundStyle !== 'none' ? { backgroundStyle } : {}),
       visibility: 'public',
       likesCount: 0,
       commentsCount: 0,
       sharesCount: 0,
+      viewsCount: 0,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -415,7 +427,11 @@ export async function createPost(
   }
 }
 
-export async function updatePostText(postId: string, text: string): Promise<void> {
+export async function updatePostText(
+  postId: string,
+  text: string,
+  backgroundStyle?: PostBackgroundStyle
+): Promise<void> {
   const safeText = text.trim().slice(0, 2000);
   const path = `posts/${postId}`;
   const activeUser = auth.currentUser;
@@ -434,11 +450,16 @@ export async function updatePostText(postId: string, text: string): Promise<void
       throw new Error('Access Denied: আপনি অন্য ব্যবহারকারীর পোস্ট Edit করতে পারবেন না।');
     }
 
-    await updateDoc(postRef, {
+    const payload: Record<string, unknown> = {
       text: safeText,
       hashtags: extractHashtags(safeText),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (backgroundStyle !== undefined) {
+      payload.backgroundStyle = backgroundStyle;
+    }
+
+    await updateDoc(postRef, payload);
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('Access Denied:')) {
       throw error;
@@ -492,6 +513,23 @@ export async function incrementPostShareCount(postId: string): Promise<void> {
     });
   } catch {
     // Non-blocking analytics counter
+  }
+}
+
+const viewedPostSessionIds = new Set<string>();
+
+export async function incrementPostViewCount(postId: string): Promise<void> {
+  if (!postId || viewedPostSessionIds.has(postId) || isFirestoreBackgroundWritesPaused()) {
+    return;
+  }
+  viewedPostSessionIds.add(postId);
+  try {
+    await updateDoc(doc(db, 'posts', postId), {
+      viewsCount: increment(1),
+    });
+  } catch (error) {
+    viewedPostSessionIds.delete(postId);
+    noteFirestoreWriteResult(error);
   }
 }
 
@@ -2288,4 +2326,263 @@ export function subscribeConversationTyping(
     window.clearInterval(sweepTimer);
     unsub();
   };
+}
+
+// --- Persistent 24-Hour Stories APIs ---
+
+const STORY_TTL_MS = 24 * 60 * 60 * 1000;
+const viewedStorySessionKeys = new Set<string>();
+
+export function subscribeStories(
+  onData: (stories: StoryItem[]) => void,
+  maxItems = 80,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const orderedQ = query(
+    collection(db, 'stories'),
+    where('visibility', '==', 'public'),
+    orderBy('createdAt', 'desc'),
+    limit(maxItems)
+  );
+  const fallbackQ = query(
+    collection(db, 'stories'),
+    where('visibility', '==', 'public'),
+    limit(Math.max(maxItems, 100))
+  );
+  return subscribeWithOrderedFallback<StoryItem>(
+    orderedQ,
+    fallbackQ,
+    'stories',
+    (snap) => {
+      const now = Date.now();
+      const activeList = snap.docs
+        .map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<StoryItem, 'id'>),
+        }))
+        .filter((story) => {
+          const expiresAtMs =
+            story.expiresAt?.toMillis?.() ??
+            ((story.createdAt?.toMillis?.() ?? now) + STORY_TTL_MS);
+          return expiresAtMs > now;
+        })
+        .sort((a, b) => {
+          const ta = a.createdAt?.toMillis?.() ?? Date.now();
+          const tb = b.createdAt?.toMillis?.() ?? Date.now();
+          return tb - ta;
+        });
+      onData(activeList.slice(0, maxItems));
+    },
+    onError
+  );
+}
+
+export async function createStory(
+  author: UserPublic,
+  payload: {
+    mediaType: StoryMediaType;
+    imageFile?: File | null;
+    mediaURL?: string;
+    videoThumbURL?: string;
+    caption?: string;
+    backgroundStyle?: PostBackgroundStyle;
+  }
+): Promise<string> {
+  const path = 'stories';
+  const activeUser = auth.currentUser;
+  if (!activeUser || activeUser.uid !== author.uid) {
+    throw new Error('Access Denied: স্টোরি শেয়ার করতে লগইন করুন।');
+  }
+
+  const safeCaption = (payload.caption || '').trim().slice(0, 300);
+  let finalMediaURL = (payload.mediaURL || '').trim().slice(0, 500000);
+  const finalThumbURL = (payload.videoThumbURL || '').trim().slice(0, 150000);
+
+  if (payload.mediaType === 'image' && payload.imageFile) {
+    validateImageFile(payload.imageFile);
+    const { dataUrl } = await compressImageToAssets(payload.imageFile, 1080, 340000);
+    finalMediaURL = dataUrl.slice(0, 500000);
+  }
+
+  if (payload.mediaType === 'video' && (!finalMediaURL || !finalMediaURL.startsWith('https://'))) {
+    throw new Error('ভিডিও স্টোরির জন্য নিরাপদ https:// ভিডিও লিংক প্রয়োজন।');
+  }
+
+  if (payload.mediaType === 'image' && !finalMediaURL) {
+    throw new Error('স্টোরির জন্য একটি ছবি নির্বাচন করুন।');
+  }
+
+  if (payload.mediaType === 'text' && !safeCaption) {
+    throw new Error('টেক্সট স্টোরির জন্য কিছু লিখুন।');
+  }
+
+  const storyRef = doc(collection(db, 'stories'));
+  const expiresAt = Timestamp.fromMillis(Date.now() + STORY_TTL_MS);
+  const backgroundStyle: PostBackgroundStyle =
+    payload.backgroundStyle && payload.backgroundStyle !== 'none'
+      ? payload.backgroundStyle
+      : payload.mediaType === 'text'
+      ? 'navy-royal'
+      : 'none';
+
+  try {
+    await setDoc(storyRef, {
+      authorId: activeUser.uid,
+      authorName: clampStr(author.displayName, 60) || 'সদস্য',
+      authorPhoto: author.photoURL.slice(0, 450000),
+      mediaType: payload.mediaType,
+      mediaURL: payload.mediaType === 'text' ? '' : finalMediaURL,
+      ...(finalThumbURL ? { videoThumbURL: finalThumbURL } : {}),
+      caption: safeCaption,
+      ...(backgroundStyle !== 'none' ? { backgroundStyle } : {}),
+      visibility: 'public',
+      reactions: {},
+      viewsCount: 0,
+      createdAt: serverTimestamp(),
+      expiresAt,
+    });
+    return storyRef.id;
+  } catch (error) {
+    if (isPermissionDeniedError(error)) {
+      throw new Error('Access Denied: স্টোরি প্রকাশ করার অনুমতি পাওয়া যায়নি।');
+    }
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function deleteStory(storyOrId: string | StoryItem): Promise<void> {
+  const storyId = typeof storyOrId === 'string' ? storyOrId : storyOrId.id;
+  const path = `stories/${storyId}`;
+  const activeUser = auth.currentUser;
+  if (!activeUser) {
+    throw new Error('Access Denied: স্টোরি ডিলিট করতে লগইন করুন।');
+  }
+
+  const storyRef = doc(db, 'stories', storyId);
+  try {
+    const snap = await getDoc(storyRef);
+    if (!snap.exists()) return;
+    const creatorUid = snap.data()?.authorId;
+    if (typeof creatorUid !== 'string' || creatorUid !== activeUser.uid) {
+      const adminAllowed = await checkIsUserAdmin(activeUser);
+      if (!adminAllowed) {
+        throw new Error('Access Denied: অন্য ব্যবহারকারীর স্টোরি ডিলিট করার অনুমতি আপনার নেই।');
+      }
+    }
+    await deleteDoc(storyRef);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Access Denied:')) {
+      throw error;
+    }
+    if (isPermissionDeniedError(error)) {
+      throw new Error('Access Denied: স্টোরি ডিলিট করার অনুমতি পাওয়া যায়নি।');
+    }
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function markStoryViewed(story: StoryItem, currentUser: UserPublic): Promise<void> {
+  if (!story?.id || !currentUser?.uid) return;
+  if (story.authorId === currentUser.uid) return;
+  if (isFirestoreBackgroundWritesPaused()) return;
+
+  const sessionKey = `${story.id}:${currentUser.uid}`;
+  if (viewedStorySessionKeys.has(sessionKey)) return;
+  viewedStorySessionKeys.add(sessionKey);
+
+  try {
+    const viewRef = doc(db, 'stories', story.id, 'views', currentUser.uid);
+    const existingView = await getDoc(viewRef);
+    if (existingView.exists()) {
+      return;
+    }
+
+    const batch = writeBatch(db);
+    batch.set(viewRef, {
+      userId: currentUser.uid,
+      storyId: story.id,
+      displayName: clampStr(currentUser.displayName, 60) || 'সদস্য',
+      photoURL: currentUser.photoURL.slice(0, 450000),
+      viewedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'stories', story.id), {
+      viewsCount: increment(1),
+    });
+    await batch.commit();
+  } catch (error) {
+    viewedStorySessionKeys.delete(sessionKey);
+    noteFirestoreWriteResult(error);
+  }
+}
+
+export function subscribeStoryViews(
+  storyId: string,
+  onData: (views: StoryViewEntry[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const orderedQ = query(
+    collection(db, 'stories', storyId, 'views'),
+    orderBy('viewedAt', 'desc'),
+    limit(100)
+  );
+  const fallbackQ = query(
+    collection(db, 'stories', storyId, 'views'),
+    where('storyId', '==', storyId),
+    limit(100)
+  );
+  return subscribeWithOrderedFallback<StoryViewEntry>(
+    orderedQ,
+    fallbackQ,
+    `stories/${storyId}/views`,
+    (snap) => {
+      const list = snap.docs.map((d) => d.data() as StoryViewEntry);
+      list.sort((a, b) => {
+        const ta = a.viewedAt?.toMillis?.() ?? Date.now();
+        const tb = b.viewedAt?.toMillis?.() ?? Date.now();
+        return tb - ta;
+      });
+      onData(list);
+    },
+    onError
+  );
+}
+
+export async function reactToStory(
+  story: StoryItem,
+  currentUser: UserPublic,
+  emoji: string | null
+): Promise<void> {
+  const path = `stories/${story.id}`;
+  try {
+    const storyRef = doc(db, 'stories', story.id);
+    const batch = writeBatch(db);
+    if (emoji === null) {
+      batch.update(storyRef, {
+        [`reactions.${currentUser.uid}`]: deleteField(),
+      });
+    } else {
+      const cleanEmoji = emoji.trim().slice(0, 16);
+      batch.update(storyRef, {
+        [`reactions.${currentUser.uid}`]: cleanEmoji,
+      });
+
+      if (story.authorId !== currentUser.uid) {
+        const notifRef = doc(collection(db, 'notifications'));
+        batch.set(notifRef, {
+          recipientId: story.authorId,
+          actorId: currentUser.uid,
+          actorName: clampStr(currentUser.displayName, 60),
+          actorPhoto: currentUser.photoURL.slice(0, 450000),
+          type: 'story_reaction',
+          postId: story.id,
+          message: clampStr(`${currentUser.displayName} আপনার স্টোরিতে ${cleanEmoji} রিঅ্যাক্ট করেছেন`, 200),
+          read: false,
+          createdAt: serverTimestamp(),
+        });
+      }
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
 }

@@ -11,6 +11,8 @@ import {
   type Persistence,
 } from 'firebase/auth';
 import {
+  doc,
+  getDocFromServer,
   getFirestore,
   initializeFirestore,
   type Firestore,
@@ -131,6 +133,19 @@ export const rtdb: Database | null = (() => {
     return null;
   }
 })();
+
+async function testConnection(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+
+void testConnection();
 
 export enum OperationType {
   CREATE = 'create',

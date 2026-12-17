@@ -2,6 +2,7 @@ import type { Timestamp } from 'firebase/firestore';
 
 export type NavTab =
   | 'home'
+  | 'explore'
   | 'friends'
   | 'reels'
   | 'chat'
@@ -13,6 +14,15 @@ export type NavTab =
 export type MediaType = 'text' | 'image' | 'video' | 'audio' | 'document';
 
 export type ReactionType = 'like' | 'love' | 'haha' | 'wow' | 'sad' | 'angry';
+
+export type PostBackgroundStyle =
+  | 'none'
+  | 'navy-royal'
+  | 'ocean-ice'
+  | 'sunset-glow'
+  | 'emerald-teal'
+  | 'crimson-rose'
+  | 'royal-gold';
 
 export type AppLanguage = 'bn' | 'en';
 export type AppTheme = 'light' | 'dark';
@@ -45,12 +55,14 @@ export interface Post {
   videoURL?: string;
   videoThumbURL?: string;
   mediaType?: 'text' | 'image' | 'video';
+  backgroundStyle?: PostBackgroundStyle;
   isReel?: boolean;
   visibility: 'public';
   likesCount: number;
   reactions?: Record<string, ReactionType>;
   commentsCount: number;
   sharesCount?: number;
+  viewsCount?: number;
   lastCommentId?: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -66,6 +78,45 @@ export interface PostComment {
   parentCommentId?: string;
   replyToName?: string;
   createdAt?: Timestamp;
+}
+
+export type StoryMediaType = 'image' | 'video' | 'text';
+
+export interface StoryItem {
+  id: string;
+  authorId: string;
+  authorName: string;
+  authorPhoto: string;
+  mediaType: StoryMediaType;
+  mediaURL: string;
+  videoThumbURL?: string;
+  caption: string;
+  backgroundStyle?: PostBackgroundStyle;
+  visibility: 'public';
+  reactions?: Record<string, string>;
+  viewsCount: number;
+  createdAt?: Timestamp;
+  expiresAt?: Timestamp;
+}
+
+export interface StoryViewEntry {
+  userId: string;
+  storyId: string;
+  displayName: string;
+  photoURL: string;
+  viewedAt?: Timestamp;
+}
+
+export interface AchievementBadge {
+  id: 'active_member' | 'top_creator' | 'popular_member' | 'community_star';
+  titleBn: string;
+  titleEn: string;
+  descriptionBn: string;
+  descriptionEn: string;
+  earned: boolean;
+  progress: number;
+  target: number;
+  accent: string;
 }
 
 export interface Friendship {
@@ -106,7 +157,9 @@ export type NotificationType =
   | 'comment'
   | 'friend_request'
   | 'friend_accept'
-  | 'follow';
+  | 'follow'
+  | 'story_reaction'
+  | 'story_view';
 
 export interface NotificationItem {
   id: string;

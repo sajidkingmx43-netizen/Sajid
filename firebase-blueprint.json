@@ -184,6 +184,10 @@
           "type": "string",
           "enum": ["text", "image", "video"]
         },
+        "backgroundStyle": {
+          "type": "string",
+          "enum": ["none", "navy-royal", "ocean-ice", "sunset-glow", "emerald-teal", "crimson-rose", "royal-gold"]
+        },
         "isReel": {
           "type": "boolean"
         },
@@ -202,6 +206,9 @@
           "type": "number"
         },
         "sharesCount": {
+          "type": "number"
+        },
+        "viewsCount": {
           "type": "number"
         },
         "lastCommentId": {
@@ -461,7 +468,7 @@
         },
         "type": {
           "type": "string",
-          "enum": ["like", "comment", "friend_request", "friend_accept", "follow"]
+          "enum": ["like", "comment", "friend_request", "friend_accept", "follow", "story_reaction", "story_view"]
         },
         "postId": {
           "type": "string",
@@ -696,6 +703,40 @@
         }
       },
       "required": ["messageId", "conversationId", "participants", "senderId", "text", "imageURL", "createdAt", "isRead"]
+    },
+    "Story": {
+      "title": "Story",
+      "description": "Persistent 24-hour user story supporting image, video, or styled text with reactions and view count.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "authorPhoto": { "type": "string", "minLength": 0, "maxLength": 450000 },
+        "mediaType": { "type": "string", "enum": ["image", "video", "text"] },
+        "mediaURL": { "type": "string", "minLength": 0, "maxLength": 500000 },
+        "videoThumbURL": { "type": "string", "minLength": 0, "maxLength": 150000 },
+        "caption": { "type": "string", "minLength": 0, "maxLength": 300 },
+        "backgroundStyle": { "type": "string", "enum": ["none", "navy-royal", "ocean-ice", "sunset-glow", "emerald-teal", "crimson-rose", "royal-gold"] },
+        "visibility": { "type": "string", "enum": ["public"] },
+        "reactions": { "type": "object", "description": "Per-user emoji reaction map keyed by UID." },
+        "viewsCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorName", "authorPhoto", "mediaType", "mediaURL", "caption", "visibility", "viewsCount", "createdAt", "expiresAt"]
+    },
+    "StoryView": {
+      "title": "StoryView",
+      "description": "Per-user story viewer record stored under a story.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "photoURL": { "type": "string", "minLength": 0, "maxLength": 450000 },
+        "viewedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "storyId", "displayName", "photoURL", "viewedAt"]
     }
   },
   "firestore": {
@@ -726,6 +767,14 @@
     "/posts/{postId}/comments/{commentId}": {
       "schema": { "$ref": "#/entities/PostComment" },
       "description": "Comments and replies attached to a post."
+    },
+    "/stories/{storyId}": {
+      "schema": { "$ref": "#/entities/Story" },
+      "description": "Persistent 24-hour user stories."
+    },
+    "/stories/{storyId}/views/{userId}": {
+      "schema": { "$ref": "#/entities/StoryView" },
+      "description": "Per-viewer receipt subcollection under a story, listable only by the story author."
     },
     "/friendships/{pairId}": {
       "schema": { "$ref": "#/entities/Friendship" },
